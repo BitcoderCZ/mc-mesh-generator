@@ -9,7 +9,12 @@
     <PackageId>BitcoderCZ.Minecraft.MeshGenerator</PackageId>
     <PackageTags>library;minecraft</PackageTags>
     <Description>Generate mesh from a minecraft world.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="BitcoderCZ.Minecraft.MeshGenerator.Gltf" />

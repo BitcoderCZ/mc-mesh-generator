@@ -8,7 +8,12 @@
     <PackageId>BitcoderCZ.Minecraft.MeshGenerator.Gltf</PackageId>
     <PackageTags>library;minecraft</PackageTags>
     <Description>Convert MeshData to GLTF.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.SourceLink.GitHub">
