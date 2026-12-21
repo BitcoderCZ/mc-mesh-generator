@@ -83,7 +83,7 @@ public sealed class GltfConverter : IDisposable
 
             var material = new MaterialBuilder(textureId)
                 .WithBaseColor(new SharpGLTF.Memory.MemoryImage(textureBytes), colorMultiplier)
-                .WithDoubleSide(false)
+                .WithDoubleSide(IsEntityTexture(textureId))
                 .WithAlpha(IsTextureSemiTransparent(textureId) ? AlphaMode.BLEND : AlphaMode.MASK)
                 .WithMetallicRoughness(0, 1);
 
@@ -149,8 +149,11 @@ public sealed class GltfConverter : IDisposable
         return (textureId, null);
     }
 
+    private static bool IsEntityTexture(string texture)
+        => texture.Contains(":entity/", StringComparison.Ordinal) || texture.StartsWith("entity/", StringComparison.Ordinal);
+
     private static bool IsTextureSemiTransparent(string texture)
-        => texture is "minecraft:block/water_still" or "minecraft:block/water_flow" or "minecraft:block/ice" or "minecraft:block/frosted_ice_0" or "minecraft:block/frosted_ice_1" or "minecraft:block/frosted_ice_2" or "minecraft:block/frosted_ice_3" or "minecraft:block/slime_block" or "minecraft:block/honey_block_bottom" or "minecraft:block/honey_block_side" or "minecraft:block/honey_block_top" or "minecraft:block/nether_portal" || texture.Contains("_glass", StringComparison.Ordinal);
+        => texture is "minecraft:block/water_still" or "minecraft:block/water_flow" or "minecraft:block/ice" or "minecraft:block/frosted_ice_0" or "minecraft:block/frosted_ice_1" or "minecraft:block/frosted_ice_2" or "minecraft:block/frosted_ice_3" or "minecraft:block/slime_block" or "minecraft:block/honey_block_bottom" or "minecraft:block/honey_block_side" or "minecraft:block/honey_block_top" or "minecraft:block/nether_portal" or "fountain:entity/slime/tropical_slime_shell" or "minecraft:entity/slime/slime" || texture.Contains("_glass", StringComparison.Ordinal);
 
     private static Vector4 HexToVector4(int hex)
         => new(

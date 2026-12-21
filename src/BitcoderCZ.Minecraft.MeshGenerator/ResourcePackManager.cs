@@ -137,6 +137,44 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
     }
 
     /// <summary>
+    /// Attempts to get an entity <see cref="BedrockGeoModel"/> by name from any loaded resource pack.
+    /// </summary>
+    /// <param name="modelName">Name of the entity geometry model (e.g. <c>fountain:fancy_chicken</c>).</param>
+    /// <param name="model">The <see cref="BedrockGeoModel"/> if found.</param>
+    /// <returns><see langword="true"/> if found; otherwise, <see langword="false"/>.</returns>
+    public bool TryGetEntityGeoModel(string modelName, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BedrockGeoModel? model)
+    {
+        for (var i = 0; i < _packs.Length; i++)
+        {
+            if (_packs[i].TryGetEntityGeoModel(modelName, out model))
+            {
+                return true;
+            }
+        }
+
+        model = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Checks whether a texture exists in any loaded resource pack.
+    /// </summary>
+    /// <param name="name">Name of the texture.</param>
+    /// <returns><see langword="true"/> if the texture exists; otherwise, <see langword="false"/>.</returns>
+    public bool HasTexture(string name)
+    {
+        for (var i = 0; i < _packs.Length; i++)
+        {
+            if (_packs[i].HasTexture(name))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Get's the file contents of a texture.
     /// </summary>
     /// <remarks>

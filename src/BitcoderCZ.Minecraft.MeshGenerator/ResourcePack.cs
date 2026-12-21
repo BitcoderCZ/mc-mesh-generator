@@ -29,15 +29,17 @@ public sealed class ResourcePack
     private readonly DirectoryInfo _rootDir;
 
     private readonly FrozenDictionary<string, BlockModel> _models;
+    private readonly FrozenDictionary<string, BedrockGeoModel> _entityGeoModels;
     private readonly FrozenDictionary<string, HashSet<string>> _variantPropertySchema;
     private readonly FrozenDictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> _blockStatesVariant;
     private readonly FrozenDictionary<string, ImmutableArray<MultipartCase>> _blockStatesMultipart;
 
-    private ResourcePack(string name, DirectoryInfo rootDir, FrozenDictionary<string, BlockModel> blockModels, FrozenDictionary<string, HashSet<string>> variantPropertySchema, FrozenDictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> blockStatesVariant, FrozenDictionary<string, ImmutableArray<MultipartCase>> blockStatesMultipart)
+    private ResourcePack(string name, DirectoryInfo rootDir, FrozenDictionary<string, BlockModel> blockModels, FrozenDictionary<string, BedrockGeoModel> entityGeoModels, FrozenDictionary<string, HashSet<string>> variantPropertySchema, FrozenDictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> blockStatesVariant, FrozenDictionary<string, ImmutableArray<MultipartCase>> blockStatesMultipart)
     {
         Name = name;
         _rootDir = rootDir;
         _models = blockModels;
+        _entityGeoModels = entityGeoModels;
         _variantPropertySchema = variantPropertySchema;
         _blockStatesVariant = blockStatesVariant;
         _blockStatesMultipart = blockStatesMultipart;
@@ -59,6 +61,7 @@ public sealed class ResourcePack
     public static async Task<ResourcePack> LoadFromDirectoryAsync(string packName, DirectoryInfo rootDirectory, Func<string, BlockModel?>? fallbackResolver = null, CancellationToken cancellationToken = default)
     {
         var modelsJson = new Dictionary<string, BlockModelJson>(StringComparer.Ordinal);
+        var entityGeoModels = new Dictionary<string, BedrockGeoModel>(StringComparer.Ordinal);
         Dictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> blockStatesVariant = [];
         Dictionary<string, ImmutableArray<MultipartCase>> blockStatesMultipart = [];
 
@@ -79,6 +82,26 @@ public sealed class ResourcePack
                         var dirName = Path.GetFileName(subDir.Name);
                         foreach (var file in subDir.EnumerateFiles("*.json"))
                         {
+                            if (file.Name.EndsWith(".geo.json", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var geoName = file.Name[..^".geo.json".Length];
+                                using var fs = File.OpenRead(file.FullName);
+                                var parsedGeos = BedrockGeoModel.ParseAll(fs);
+                                if (parsedGeos.Count > 0)
+                                {
+                                    entityGeoModels[$"{@namespace}:{geoName}"] = parsedGeos[0].Model;
+                                    foreach (var (subName, subModel) in parsedGeos)
+                                    {
+                                        if (!string.IsNullOrEmpty(subName))
+                                        {
+                                            entityGeoModels[$"{@namespace}:{geoName}#{subName}"] = subModel;
+                                        }
+                                    }
+                                }
+
+                                continue;
+                            }
+
                             var modelName = Path.GetFileNameWithoutExtension(file.Name);
                             BlockModelJson model;
                             using (var fs = File.OpenRead(file.FullName))
@@ -216,7 +239,7 @@ public sealed class ResourcePack
             variantPropertySchema.Add(item.Key.BlockId, propertyNames);
         }
 
-        return new ResourcePack(packName, rootDirectory, models.ToFrozenDictionary(), variantPropertySchema.ToFrozenDictionary(), blockStatesVariant.ToFrozenDictionary(), blockStatesMultipart.ToFrozenDictionary());
+        return new ResourcePack(packName, rootDirectory, models.ToFrozenDictionary(), entityGeoModels.ToFrozenDictionary(), variantPropertySchema.ToFrozenDictionary(), blockStatesVariant.ToFrozenDictionary(), blockStatesMultipart.ToFrozenDictionary());
 
         BlockModel? ResolveModel(string modelName)
         {
@@ -603,6 +626,47 @@ public sealed class ResourcePack
         var textureData = await TryGetTextureDataAsync(name, cancellationToken);
 
         return textureData is null ? throw new FileNotFoundException() : textureData;
+    }
+
+    /// <summary>
+    /// Attempts to get an entity <see cref="BedrockGeoModel"/> by name (e.g. <c>fountain:fancy_chicken</c>).
+    /// </summary>
+    /// <param name="modelName">Name of the entity geometry model.</param>
+    /// <param name="model">The <see cref="BedrockGeoModel"/> if found.</param>
+    /// <returns><see langword="true"/> if found; otherwise, <see langword="false"/>.</returns>
+    public bool TryGetEntityGeoModel(string modelName, [NotNullWhen(true)] out BedrockGeoModel? model)
+        => _entityGeoModels.TryGetValue(modelName, out model);
+
+    /// <summary>
+    /// Checks whether a texture file exists in this resource pack.
+    /// </summary>
+    /// <param name="name">Name of the texture.</param>
+    /// <returns><see langword="true"/> if the texture exists; otherwise, <see langword="false"/>.</returns>
+    public bool HasTexture(string name)
+    {
+        var @namespace = "minecraft";
+        var path = name;
+
+        var colonIdx = name.IndexOf(':');
+        if (colonIdx >= 0)
+        {
+            @namespace = name[..colonIdx];
+            path = name[(colonIdx + 1)..];
+        }
+
+        var hashIdx = path.IndexOf('#');
+        if (hashIdx >= 0)
+        {
+            path = path[..hashIdx];
+        }
+
+        var file = Path.Combine(_rootDir.FullName, "assets", @namespace, "textures", path);
+        if (!Path.HasExtension(file))
+        {
+            file += ".png";
+        }
+
+        return File.Exists(file);
     }
 
     /// <summary>

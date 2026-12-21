@@ -72,11 +72,16 @@ internal static partial class RegionUtils
     {
         ValidateLocalCoords(localPosition);
 
+        if (regionData.Length < HeaderLength)
+        {
+            return false;
+        }
+
         var chunkIndex = LocalToIndex(localPosition);
 
         var offset = BinaryPrimitives.ReadInt32BigEndian(regionData[(chunkIndex * 4)..]) >> 8;
 
-        return offset >= 2;
+        return offset >= 2 && (offset * ChunkSize) + 5 <= regionData.Length;
     }
 
     public static IEnumerable<int2> GetChunkPositions(ReadOnlyMemory<byte> regionData)

@@ -83,8 +83,30 @@ public sealed class WorldMeshGenerator
             lastReportedPercentage = currentPercentage;
         }
 
-        var processChunksProgress = progress?.WrapRange(0.90, 1.00);
+        var processChunksProgress = progress?.WrapRange(0.90, 0.98);
         ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
+
+        var entitiesDir = Path.Combine(path, "entities");
+        if (Directory.Exists(entitiesDir))
+        {
+            var entityGenerator = new EntityMeshGenerator(_resourcePack);
+            foreach (var entityRegionPath in Directory.GetFiles(entitiesDir, "*.mca"))
+            {
+                var regionFile = new FileInfo(entityRegionPath);
+                if (regionFile.Length < RegionUtils.HeaderLength)
+                {
+                    continue;
+                }
+
+                using var entryStream = regionFile.OpenRead();
+                var regionData = GC.AllocateUninitializedArray<byte>(checked((int)regionFile.Length));
+                await entryStream.ReadExactlyAsync(regionData, cancellationToken);
+
+                ProcessEntityRegion(regionData, entityGenerator, worldOffset, mesh);
+            }
+        }
+
+        progress?.Report(new ProgressReport(1.0, null));
 
         return mesh.Drain();
     }
@@ -149,10 +171,47 @@ public sealed class WorldMeshGenerator
             }
         }
 
-        var processChunksProgress = progress?.WrapRange(0.90, 1.00);
+        var processChunksProgress = progress?.WrapRange(0.90, 0.98);
         ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
 
+        var entityGenerator = new EntityMeshGenerator(_resourcePack);
+        foreach (var entry in worldDataZip.Entries)
+        {
+            if (entry.FullName.StartsWith("entities/", StringComparison.Ordinal)
+                && entry.FullName.EndsWith(".mca", StringComparison.Ordinal)
+                && entry.Length >= RegionUtils.HeaderLength)
+            {
+                using var entryStream = await entry.OpenAsync(cancellationToken);
+                var regionData = GC.AllocateUninitializedArray<byte>(checked((int)entry.Length));
+                await entryStream.ReadExactlyAsync(regionData, cancellationToken);
+
+                ProcessEntityRegion(regionData, entityGenerator, worldOffset, mesh);
+            }
+        }
+
+        progress?.Report(new ProgressReport(1.0, null));
+
         return mesh.Drain();
+    }
+
+    private static void ProcessEntityRegion(byte[] regionData, EntityMeshGenerator entityGenerator, int3 worldOffset, MeshData.Builder mesh)
+    {
+        foreach (var localPosition in RegionUtils.GetChunkPositions(regionData))
+        {
+            var chunkNBT = RegionUtils.ReadChunkNTB(regionData, localPosition);
+            if (!chunkNBT.DocumentRoot.Value.TryGetValue("Entities", out var entitiesTag) || entitiesTag is not TagList entitiesList)
+            {
+                continue;
+            }
+
+            foreach (var item in entitiesList.Value)
+            {
+                if (item is TagCompound entityTag)
+                {
+                    entityGenerator.GenerateEntityMesh(entityTag, worldOffset, mesh);
+                }
+            }
+        }
     }
 
     private void ProcessChunks(Dictionary<int3, CachedSubChunk> subChunkCache, MeshData.Builder mesh, int3 worldOffset, IProgress<ProgressReport>? progress)
@@ -272,7 +331,7 @@ public sealed class WorldMeshGenerator
             {
                 var currentWorldPos = chunkBlockPosition + blockPosition + offset;
 
-                if (blockName is "minecraft:water" or "minecraft:lava")
+                if (blockName is "minecraft:water" or "minecraft:lava" or "fountain:mud")
                 {
                     mesh.RegisterBlock(currentWorldPos);
                     GenerateFluidMesh(blockName, paletteEntry, currentWorldPos, mesh, ref state, GetBlockAtPosImpl, disposeBlockState);
@@ -397,8 +456,15 @@ public sealed class WorldMeshGenerator
          Action<BlockState> disposeBlockState)
          where TState : struct
     {
-        var isWater = blockName is "minecraft:water";
-        var textureName = isWater ? "minecraft:block/water_still" : "minecraft:block/lava_still";
+        var textureName = blockName switch
+        {
+            "minecraft:water" => "minecraft:block/water_still",
+            "minecraft:lava" => "minecraft:block/lava_still",
+            "fountain:mud" => _resourcePack.HasTexture("fountain:block/mud_still")
+                ? "fountain:block/mud_still"
+                : "minecraft:block/water_still#4E331F",
+            _ => "minecraft:block/water_still",
+        };
         var primitive = mesh.GetPrimitive(textureName);
 
         // Calculate base height for the current block (fallback)
@@ -418,7 +484,7 @@ public sealed class WorldMeshGenerator
         }
         else if (level > 0)
         {
-            baseHeight = Math.Max(0.1f, (14f - level * 1.5f) / 16f);
+            baseHeight = float.Max(0.1f, (14f - level * 1.5f) / 16f);
         }
 
         float GetFluidHeightForBlock(int3 pos, ref TState state)
@@ -455,7 +521,7 @@ public sealed class WorldMeshGenerator
                 return 1f;
             }
 
-            return Math.Max(0.1f, (14f - blockLevel * 1.5f) / 16f);
+            return float.Max(0.1f, (14f - blockLevel * 1.5f) / 16f);
         }
 
         float GetCornerHeight(int dx, int dz, ref TState state)
