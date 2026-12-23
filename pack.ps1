@@ -6,7 +6,7 @@ Param (
 	[string]$Configuration = 'Release'
 )
 
-Remove-Item "./nupkgs/*"
-dotnet clean
-dotnet build -c $Configuration -p:WarningLevel=0 -p:PACKAGE_PUBLISH=true
-dotnet pack -c $Configuration -o nupkgs/ -p:WarningLevel=0 -p:PACKAGE_PUBLISH=true
+Remove-Item "./nupkgs/*" -ErrorAction SilentlyContinue
+dotnet clean -c $Configuration
+dotnet build -c $Configuration --no-incremental -p:WarningLevel=0 -p:PACKAGE_PUBLISH=true
+dotnet pack -c $Configuration --no-build -o nupkgs/ -p:WarningLevel=0 -p:PACKAGE_PUBLISH=true

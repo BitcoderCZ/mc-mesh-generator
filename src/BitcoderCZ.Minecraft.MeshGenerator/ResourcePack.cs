@@ -63,7 +63,7 @@ public sealed class ResourcePack
         var modelsJson = new Dictionary<string, BlockModelJson>(StringComparer.Ordinal);
         var entityGeoModels = new Dictionary<string, BedrockGeoModel>(StringComparer.Ordinal);
         Dictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> blockStatesVariant = [];
-        Dictionary<string, ImmutableArray<MultipartCase>> blockStatesMultipart = [];
+        var blockStatesMultipart = new Dictionary<string, ImmutableArray<MultipartCase>>(StringComparer.Ordinal);
 
         var assetsDir = new DirectoryInfo(Path.Combine(rootDirectory.FullName, "assets"));
 

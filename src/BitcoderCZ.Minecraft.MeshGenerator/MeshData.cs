@@ -14,11 +14,13 @@ public sealed class MeshData
     /// <param name="primitives">Primitives in the mesh.</param>
     /// <param name="boundsMin">The minimum vertex position of the mesh.</param>
     /// <param name="boundsMax">The maximum vertex position of the mesh.</param>
-    public MeshData(IReadOnlyDictionary<string, MeshPrimitive> primitives, Vector3 boundsMin, Vector3 boundsMax)
+    /// <param name="embeddedTextures">Optional embedded PNG texture bytes keyed by texture ID.</param>
+    public MeshData(IReadOnlyDictionary<string, MeshPrimitive> primitives, Vector3 boundsMin, Vector3 boundsMax, IReadOnlyDictionary<string, byte[]>? embeddedTextures = null)
     {
         Primitives = primitives;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
+        EmbeddedTextures = embeddedTextures ?? new Dictionary<string, byte[]>(StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -28,6 +30,11 @@ public sealed class MeshData
     /// Optionally may contain hex color at the end for tint (e.g. minecraft:entity/banner_base#D83F36)
     /// </remarks>
     public IReadOnlyDictionary<string, MeshPrimitive> Primitives { get; }
+
+    /// <summary>
+    /// Gets embedded PNG texture data keyed by texture ID (e.g. Mob of Me skins stored in entity NBT).
+    /// </summary>
+    public IReadOnlyDictionary<string, byte[]> EmbeddedTextures { get; }
 
     /// <summary>
     /// Gets the minimum vertex position of the mesh.
@@ -44,7 +51,9 @@ public sealed class MeshData
     /// </summary>
     public sealed class Builder
     {
-        private Dictionary<string, MeshPrimitive.Builder> _primitives = [];
+        private Dictionary<string, MeshPrimitive.Builder> _primitives = [with(StringComparer.Ordinal)];
+
+        private Dictionary<string, byte[]> _embeddedTextures = [with(StringComparer.Ordinal)];
 
         private int3 _boundsMin = new(int.MaxValue);
 
@@ -77,20 +86,30 @@ public sealed class MeshData
         }
 
         /// <summary>
+        /// Registers embedded PNG texture bytes for a given texture key.
+        /// </summary>
+        /// <param name="texture">The texture key.</param>
+        /// <param name="data">The raw PNG bytes.</param>
+        public void RegisterEmbeddedTexture(string texture, byte[] data)
+            => _embeddedTextures.TryAdd(texture, data);
+
+        /// <summary>
         /// Drains the data to a new <see cref="MeshData"/>.
         /// </summary>
         /// <returns>The new <see cref="MeshData"/>.</returns>
         public MeshData Drain()
         {
             var primitives = _primitives;
+            var embeddedTextures = _embeddedTextures;
             var boundsMin = _boundsMin;
             var boundsMax = _boundsMax;
 
-            _primitives = [];
+            _primitives = [with(StringComparer.Ordinal)];
+            _embeddedTextures = [with(StringComparer.Ordinal)];
             _boundsMin = new(int.MaxValue);
             _boundsMax = new(int.MinValue);
 
-            return new MeshData(primitives.ToDictionary(item => item.Key, item => item.Value.Drain(), StringComparer.Ordinal), boundsMin, boundsMax);
+            return new MeshData(primitives.ToDictionary(item => item.Key, item => item.Value.Drain(), StringComparer.Ordinal), boundsMin, boundsMax, embeddedTextures);
         }
     }
 }

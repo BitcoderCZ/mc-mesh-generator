@@ -77,7 +77,22 @@ public sealed class GltfConverter : IDisposable
             var (textureId, inlineColor) = ParseTextureKey(kvp.Key);
             var primitiveData = kvp.Value;
 
-            var textureBytes = await _resourcePackManager.GetTextureDataAsync(textureId);
+            byte[] textureBytes;
+            if (mesh.EmbeddedTextures.TryGetValue(textureId, out var embeddedBytes))
+            {
+                textureBytes = embeddedBytes;
+            }
+            else
+            {
+                var queryIdx = textureId.IndexOf('?');
+                var baseTextureId = queryIdx >= 0 ? textureId[..queryIdx] : textureId;
+                if (baseTextureId is "fountain:entity/persona_mob" && !_resourcePackManager.HasTexture(baseTextureId))
+                {
+                    baseTextureId = "minecraft:entity/player/wide/steve";
+                }
+
+                textureBytes = await _resourcePackManager.GetTextureDataAsync(baseTextureId);
+            }
 
             var colorMultiplier = inlineColor ?? await TryGetColorMultiplierAsync(textureId, biome);
 

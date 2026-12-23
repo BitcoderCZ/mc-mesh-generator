@@ -22,7 +22,7 @@ internal sealed class EntityMeshGenerator
 
     public void GenerateEntityMesh(TagCompound entityTag, int3 worldOffset, MeshData.Builder mesh)
     {
-        if (!entityTag.Value.TryGetValue("id", out var idTag) || idTag is not TagString idStr)
+        if (!entityTag.Value.TryGetValue("id", out var idTag) || idTag is not TagString idStr || string.IsNullOrEmpty(idStr.Value))
         {
             return;
         }
@@ -278,8 +278,30 @@ internal sealed class EntityMeshGenerator
             // === Mob of Me ===
             case "fountain:persona_mob":
                 {
-                    var tex = ResolveTexture("fountain:entity/persona_mob", "minecraft:entity/player/wide/steve");
-                    BuildHumanoid(mesh.GetPrimitive(tex), entityTransform, 64f, 64f, armsRaised: false);
+                    var skinId = GetString(entityTag, "PersonaSkinId");
+                    var appearance = GetString(entityTag, "PersonaAppearance");
+                    var isSlim = GetBool(entityTag, "PersonaSkinIsSlim")
+                        || appearance.Contains("\"arm\":\"slim\"", StringComparison.OrdinalIgnoreCase)
+                        || appearance.Contains("customSlim", StringComparison.OrdinalIgnoreCase)
+                        || skinId.Contains("Alex", StringComparison.OrdinalIgnoreCase);
+
+                    string tex;
+                    if (entityTag.Value.TryGetValue("PersonaSkinPng", out var skinPngTag) && skinPngTag is TagByteArray { Value.Length: > 0 } skinPng)
+                    {
+                        var hash = System.Security.Cryptography.SHA256.HashData(skinPng.Value);
+                        tex = $"fountain:entity/persona_mob?embedded={Convert.ToHexString(hash.AsSpan(0, 8))}";
+                        mesh.RegisterEmbeddedTexture(tex, skinPng.Value);
+                    }
+                    else if (isSlim)
+                    {
+                        tex = ResolveTexture("fountain:entity/persona_mob", "minecraft:entity/player/slim/alex", "minecraft:entity/player/wide/steve");
+                    }
+                    else
+                    {
+                        tex = ResolveTexture("fountain:entity/persona_mob", "minecraft:entity/player/wide/steve");
+                    }
+
+                    BuildHumanoid(mesh.GetPrimitive(tex), entityTransform, 64f, 64f, armsRaised: false, isSlim: isSlim, includeOverlay: true);
                     break;
                 }
 
@@ -749,8 +771,9 @@ internal sealed class EntityMeshGenerator
         AddBox(primitive, world, 5f, 6f, -1f, 9f, 2f, 2f, 32f, 0f, 64f, 64f);
     }
 
-    private static void BuildHumanoid(MeshPrimitive.Builder primitive, Matrix4x4 world, float textureW, float textureH, bool armsRaised)
+    private static void BuildHumanoid(MeshPrimitive.Builder primitive, Matrix4x4 world, float textureW, float textureH, bool armsRaised, bool isSlim = false, bool includeOverlay = false)
     {
+        var armW = isSlim ? 3f : 4f;
         // Head
         AddBox(primitive, world, -4f, -8f, -4f, 8f, 8f, 8f, 0f, 0f, textureW, textureH);
         // Body
@@ -759,18 +782,29 @@ internal sealed class EntityMeshGenerator
         if (armsRaised)
         {
             var armRot = PartRotation(0f, 2f, 0f, -90f, 0f, 0f) * world;
-            AddBox(primitive, armRot, -8f, 0f, -2f, 4f, 12f, 4f, 40f, 16f, textureW, textureH);
-            AddBox(primitive, armRot, 4f, 0f, -2f, 4f, 12f, 4f, 40f, 16f, textureW, textureH);
+            AddBox(primitive, armRot, -4f - armW, 0f, -2f, armW, 12f, 4f, 40f, 16f, textureW, textureH);
+            AddBox(primitive, armRot, 4f, 0f, -2f, armW, 12f, 4f, 40f, 16f, textureW, textureH);
         }
         else
         {
-            AddBox(primitive, world, -8f, 0f, -2f, 4f, 12f, 4f, 40f, 16f, textureW, textureH);
-            AddBox(primitive, world, 4f, 0f, -2f, 4f, 12f, 4f, 32f, 48f, textureW, textureH);
+            AddBox(primitive, world, -4f - armW, 0f, -2f, armW, 12f, 4f, 40f, 16f, textureW, textureH);
+            AddBox(primitive, world, 4f, 0f, -2f, armW, 12f, 4f, 32f, 48f, textureW, textureH);
         }
 
         // Legs
         AddBox(primitive, world, -4f, 12f, -2f, 4f, 12f, 4f, 0f, 16f, textureW, textureH);
         AddBox(primitive, world, 0f, 12f, -2f, 4f, 12f, 4f, 16f, 48f, textureW, textureH);
+
+        // Second skin layer for 64x64 player skins
+        if (includeOverlay && textureH >= 64f)
+        {
+            AddBox(primitive, world, -4f, -8f, -4f, 8f, 8f, 8f, 32f, 0f, textureW, textureH, inflate: 0.5f);
+            AddBox(primitive, world, -4f, 0f, -2f, 8f, 12f, 4f, 16f, 32f, textureW, textureH, inflate: 0.25f);
+            AddBox(primitive, world, -4f - armW, 0f, -2f, armW, 12f, 4f, 40f, 32f, textureW, textureH, inflate: 0.25f);
+            AddBox(primitive, world, 4f, 0f, -2f, armW, 12f, 4f, 48f, 48f, textureW, textureH, inflate: 0.25f);
+            AddBox(primitive, world, -4f, 12f, -2f, 4f, 12f, 4f, 0f, 32f, textureW, textureH, inflate: 0.25f);
+            AddBox(primitive, world, 0f, 12f, -2f, 4f, 12f, 4f, 0f, 48f, textureW, textureH, inflate: 0.25f);
+        }
     }
 
     private static void BuildSkeleton(MeshPrimitive.Builder primitive, Matrix4x4 world)
@@ -1071,6 +1105,9 @@ internal sealed class EntityMeshGenerator
 
     private static byte GetByte(TagCompound tag, string key, byte defaultValue = 0)
         => tag.Value.TryGetValue(key, out var value) && value is TagByte b ? b.Value : defaultValue;
+
+    private static string GetString(TagCompound tag, string key)
+        => tag.Value.TryGetValue(key, out var value) && value is TagString { Value: not null } s ? s.Value : string.Empty;
 
     private static string GetSheepDyeHex(byte color) => color switch
     {

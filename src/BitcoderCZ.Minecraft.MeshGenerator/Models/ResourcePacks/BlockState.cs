@@ -158,11 +158,11 @@ public readonly struct BlockState : IEquatable<BlockState>
     private int CalculateHash()
     {
         var hash = new HashCode();
-        hash.Add(BlockId);
+        hash.Add(BlockId, StringComparer.Ordinal);
         foreach (var prop in Properties)
         {
-            hash.Add(prop.Key);
-            hash.Add(prop.Value);
+            hash.Add(prop.Key, StringComparer.Ordinal);
+            hash.Add(prop.Value, StringComparer.Ordinal);
         }
 
         return hash.ToHashCode();
