@@ -491,13 +491,17 @@ public sealed class ResourcePack
         var resultLength = 0;
         foreach (var item in multipart)
         {
+            if (resultLength >= result.Length)
+            {
+                break;
+            }
+
             if (item.When is null || DoesConditionMatch(item.When.Value, blockState))
             {
                 result[resultLength++] = PickRandomVariant(item.Apply, item.TotalWeight, rng);
             }
         }
 
-        Debug.Assert(resultLength > 0);
         return resultLength;
 
         static VariantModel PickRandomVariant<TCollection>(TCollection variants, int totalWeight, Random rng)

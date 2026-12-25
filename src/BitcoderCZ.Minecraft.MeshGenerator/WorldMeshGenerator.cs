@@ -338,8 +338,6 @@ public sealed class WorldMeshGenerator
                     goto incrementPos;
                 }
 
-                mesh.RegisterBlock(currentWorldPos);
-
                 var propertiesArrayLength = 0;
                 if (paletteEntry.Value.TryGetValue("Properties", out var propertiesTag))
                 {
@@ -356,7 +354,12 @@ public sealed class WorldMeshGenerator
                 }
 
                 var blockState = BlockState.CreateNoCopy(blockName, propertiesArray, propertiesArrayLength);
-                var modelVariantsLength = _resourcePack.GetModelVariants(blockState, _rng, modelVariants);
+                if (!_resourcePack.TryGetModelVariants(blockState, _rng, modelVariants, out var modelVariantsLength))
+                {
+                    goto incrementPos;
+                }
+
+                mesh.RegisterBlock(currentWorldPos);
 
                 foreach (var modelVariant in modelVariants.AsSpan(0, modelVariantsLength))
                 {
@@ -387,7 +390,10 @@ public sealed class WorldMeshGenerator
     private void GenerateBlockMesh<TState>(VariantModel modelVariant, int3 blockPosition, MeshData.Builder mesh, ref TState state, GetBlockAtPos<TState> getBlockAtPos, Action<BlockState> disposeBlockState)
         where TState : struct
     {
-        var model = _resourcePack.GetModel(modelVariant.Model);
+        if (!_resourcePack.TryGetModel(modelVariant.Model, out var model))
+        {
+            return;
+        }
 
         var variantTransform = GeneratorUtils.CreateVariantTransform(modelVariant);
 
@@ -436,7 +442,17 @@ public sealed class WorldMeshGenerator
                 var actualTexture = face.Texture;
                 while (actualTexture.StartsWith('#') && model.Textures is not null)
                 {
-                    model.Textures.TryGetValue(actualTexture[1..], out actualTexture!);
+                    if (!model.Textures.TryGetValue(actualTexture[1..], out var resolvedTexture))
+                    {
+                        break;
+                    }
+
+                    actualTexture = resolvedTexture;
+                }
+
+                if (string.IsNullOrEmpty(actualTexture) || actualTexture.StartsWith('#'))
+                {
+                    continue;
                 }
 
                 var primitive = mesh.GetPrimitive(actualTexture);
@@ -603,15 +619,20 @@ public sealed class WorldMeshGenerator
         }
 
         var modelVariants = ArrayPool<VariantModel>.Shared.Rent(64);
+        try
+        {
+            // todo: the rng doesn't change this... right?
+            if (!_resourcePack.TryGetModelVariants(blockState, _rng, modelVariants, out var modelVariantsLength))
+            {
+                return false;
+            }
 
-        // todo: the rng doesn't change this... right?
-        var modelVariantsLength = _resourcePack.GetModelVariants(blockState, _rng, modelVariants);
-
-        var result = IsFaceFullAndOpaque(modelVariants.AsSpan(0, modelVariantsLength), faceDirection);
-
-        ArrayPool<VariantModel>.Shared.Return(modelVariants);
-
-        return result;
+            return IsFaceFullAndOpaque(modelVariants.AsSpan(0, modelVariantsLength), faceDirection);
+        }
+        finally
+        {
+            ArrayPool<VariantModel>.Shared.Return(modelVariants);
+        }
     }
 
     private bool IsFaceFullAndOpaque(ReadOnlySpan<VariantModel> modelVariants, Direction faceDirection)
@@ -623,8 +644,7 @@ public sealed class WorldMeshGenerator
 
         foreach (var modelVariant in modelVariants)
         {
-            var model = _resourcePack.GetModel(modelVariant.Model);
-            if (model is null || model.Elements.IsDefaultOrEmpty)
+            if (!_resourcePack.TryGetModel(modelVariant.Model, out var model) || model.Elements.IsDefaultOrEmpty)
             {
                 continue;
             }

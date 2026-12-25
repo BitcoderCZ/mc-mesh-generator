@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using BitcoderCZ.Minecraft.MeshGenerator.Models.ResourcePacks;
 using SixLabors.ImageSharp.PixelFormats;
@@ -103,18 +104,38 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
     /// <param name="rng">The RNG deciding which model to choose.</param>
     /// <param name="result">The result model variants.</param>
     /// <returns>The number of model variants.</returns>
+    /// <exception cref="KeyNotFoundException">Thrown when no model variants exist for the specified <see cref="BlockState"/> in any loaded resource pack.</exception>
     public int GetModelVariants(BlockState blockState, Random rng, Span<VariantModel> result)
     {
-        for (var i = 0; i < _packs.Length; i++)
+        if (TryGetModelVariants(blockState, rng, result, out var count))
         {
-            var count = _packs[i].GetModelVariants(blockState, rng, result);
-            if (count > 0)
-            {
-                return count;
-            }
+            return count;
         }
 
         throw new KeyNotFoundException($"BlockState variant for '{blockState.BlockId}' not found in any loaded resource pack.");
+    }
+
+    /// <summary>
+    /// Attempts to get the model variants to render for a given <see cref="BlockState"/>.
+    /// </summary>
+    /// <param name="blockState">The <see cref="BlockState"/>.</param>
+    /// <param name="rng">The RNG deciding which model to choose.</param>
+    /// <param name="result">The result model variants.</param>
+    /// <param name="count">The number of model variants written to <paramref name="result"/>.</param>
+    /// <returns><see langword="true"/> if at least one model variant was found; otherwise, <see langword="false"/>.</returns>
+    public bool TryGetModelVariants(BlockState blockState, Random rng, Span<VariantModel> result, out int count)
+    {
+        for (var i = 0; i < _packs.Length; i++)
+        {
+            count = _packs[i].GetModelVariants(blockState, rng, result);
+            if (count > 0)
+            {
+                return true;
+            }
+        }
+
+        count = 0;
+        return false;
     }
 
     /// <summary>
@@ -125,15 +146,32 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
     /// <exception cref="KeyNotFoundException">Thrown when the model does not exist in the resource pack.</exception>
     public BlockModel GetModel(string modelName)
     {
-        for (var i = 0; i < _packs.Length; i++)
+        if (TryGetModel(modelName, out var model))
         {
-            if (_packs[i].TryGetModel(modelName, out var model))
-            {
-                return model;
-            }
+            return model;
         }
 
         throw new KeyNotFoundException($"BlockModel '{modelName}' not found in any loaded resource pack.");
+    }
+
+    /// <summary>
+    /// Attempts to get a <see cref="BlockModel"/> by name from any loaded resource pack.
+    /// </summary>
+    /// <param name="modelName">Name of the model.</param>
+    /// <param name="model">The <see cref="BlockModel"/> if found.</param>
+    /// <returns><see langword="true"/> if found; otherwise, <see langword="false"/>.</returns>
+    public bool TryGetModel(string modelName, [NotNullWhen(true)] out BlockModel? model)
+    {
+        for (var i = 0; i < _packs.Length; i++)
+        {
+            if (_packs[i].TryGetModel(modelName, out model))
+            {
+                return true;
+            }
+        }
+
+        model = null;
+        return false;
     }
 
     /// <summary>
@@ -142,7 +180,7 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
     /// <param name="modelName">Name of the entity geometry model (e.g. <c>fountain:fancy_chicken</c>).</param>
     /// <param name="model">The <see cref="BedrockGeoModel"/> if found.</param>
     /// <returns><see langword="true"/> if found; otherwise, <see langword="false"/>.</returns>
-    public bool TryGetEntityGeoModel(string modelName, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BedrockGeoModel? model)
+    public bool TryGetEntityGeoModel(string modelName, [NotNullWhen(true)] out BedrockGeoModel? model)
     {
         for (var i = 0; i < _packs.Length; i++)
         {
@@ -186,6 +224,26 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
     /// <exception cref="FileNotFoundException">Thrown when the texture file does not exist.</exception>
     public async Task<byte[]> GetTextureDataAsync(string name, CancellationToken cancellationToken = default)
     {
+        var textureData = await TryGetTextureDataAsync(name, cancellationToken);
+        if (textureData is not null)
+        {
+            return textureData;
+        }
+
+        throw new FileNotFoundException($"Texture '{name}' not found in any loaded resource pack.");
+    }
+
+    /// <summary>
+    /// Attempts to get the file contents of a texture from any loaded resource pack.
+    /// </summary>
+    /// <remarks>
+    /// For animated textures, only the first frame is returned, in the png format.
+    /// </remarks>
+    /// <param name="name">Name of the texture.</param>
+    /// <param name="cancellationToken">A <see cref="CancellationToken"/>.</param>
+    /// <returns>The texture bytes if found; otherwise, <see langword="null"/>.</returns>
+    public async Task<byte[]?> TryGetTextureDataAsync(string name, CancellationToken cancellationToken = default)
+    {
         for (var i = 0; i < _packs.Length; i++)
         {
             var textureData = await _packs[i].TryGetTextureDataAsync(name, cancellationToken);
@@ -195,24 +253,30 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
             }
         }
 
-        throw new FileNotFoundException($"Texture '{name}' not found in any loaded resource pack.");
+        return null;
     }
 
     internal async Task<SixLabors.ImageSharp.Image<Rgba32>> GetTextureImageAsync(string name, CancellationToken cancellationToken = default)
     {
-        for (var i = 0; i < _packs.Length; i++)
+        var image = await TryGetTextureImageAsync(name, cancellationToken);
+        if (image is not null)
         {
-            var textureData = await _packs[i].TryGetTextureDataAsync(name, cancellationToken);
-            if (textureData is not null)
-            {
-                using (var ms = new MemoryStream(textureData))
-                {
-                    return await SixLabors.ImageSharp.Image.LoadAsync<Rgba32>(ms, cancellationToken);
-                }
-            }
+            return image;
         }
 
         throw new FileNotFoundException($"Colormap texture '{name}' not found in any loaded resource pack.");
+    }
+
+    internal async Task<SixLabors.ImageSharp.Image<Rgba32>?> TryGetTextureImageAsync(string name, CancellationToken cancellationToken = default)
+    {
+        var textureData = await TryGetTextureDataAsync(name, cancellationToken);
+        if (textureData is null)
+        {
+            return null;
+        }
+
+        using var ms = new MemoryStream(textureData);
+        return await SixLabors.ImageSharp.Image.LoadAsync<Rgba32>(ms, cancellationToken);
     }
 
     /// <inheritdoc/>

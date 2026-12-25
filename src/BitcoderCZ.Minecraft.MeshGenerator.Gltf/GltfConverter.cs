@@ -44,8 +44,10 @@ public sealed class GltfConverter : IDisposable
         { "minecraft:block/attached_melon_stem", HexToVector4(0xFFFF00) },
     }.ToFrozenDictionary();
 
+    private static readonly Lazy<byte[]> MissingTexturePng = new(CreateMissingTexturePng);
+
     private readonly ResourcePackManager _resourcePackManager;
-    private readonly ConcurrentDictionary<string, Image<Rgba32>> _textureImageCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Image<Rgba32>?> _textureImageCache = new(StringComparer.Ordinal);
     private bool _disposed;
 
     /// <summary>
@@ -91,7 +93,7 @@ public sealed class GltfConverter : IDisposable
                     baseTextureId = "minecraft:entity/player/wide/steve";
                 }
 
-                textureBytes = await _resourcePackManager.GetTextureDataAsync(baseTextureId);
+                textureBytes = await _resourcePackManager.TryGetTextureDataAsync(baseTextureId) ?? MissingTexturePng.Value;
             }
 
             var colorMultiplier = inlineColor ?? await TryGetColorMultiplierAsync(textureId, biome);
@@ -262,7 +264,7 @@ public sealed class GltfConverter : IDisposable
         {
             if (!_textureImageCache.TryGetValue(path, out var img))
             {
-                img = await _resourcePackManager.GetTextureImageAsync(path);
+                img = await _resourcePackManager.TryGetTextureImageAsync(path);
                 // add to cache even if null, so don't have to look up from _resourcePackManager again
                 _textureImageCache[path] = img;
             }
@@ -279,6 +281,21 @@ public sealed class GltfConverter : IDisposable
         {
             return null;
         }
+    }
+
+    private static byte[] CreateMissingTexturePng()
+    {
+        using var image = new Image<Rgba32>(2, 2);
+        var magenta = new Rgba32(248, 0, 248, 255);
+        var black = new Rgba32(0, 0, 0, 255);
+        image[0, 0] = magenta;
+        image[1, 0] = black;
+        image[0, 1] = black;
+        image[1, 1] = magenta;
+
+        using var ms = new MemoryStream();
+        image.SaveAsPng(ms);
+        return ms.ToArray();
     }
 
     private sealed record Biome(string Name, float Temperature, float Downfall);

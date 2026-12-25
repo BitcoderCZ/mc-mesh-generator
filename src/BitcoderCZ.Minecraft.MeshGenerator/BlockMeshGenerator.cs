@@ -40,15 +40,20 @@ public sealed partial class BlockMeshGenerator
         var mesh = new MeshData.Builder();
 
         var modelVariants = ArrayPool<VariantModel>.Shared.Rent(64);
-
-        var modelVariantsLength = _resourcePack.GetModelVariants(blockState, _rng, modelVariants);
-
-        for (var i = 0; i < modelVariantsLength; i++)
+        try
         {
-            await GenerateBlockMesh(modelVariants[i], blockState, mesh);
+            if (_resourcePack.TryGetModelVariants(blockState, _rng, modelVariants, out var modelVariantsLength))
+            {
+                for (var i = 0; i < modelVariantsLength; i++)
+                {
+                    await GenerateBlockMesh(modelVariants[i], blockState, mesh);
+                }
+            }
         }
-
-        ArrayPool<VariantModel>.Shared.Return(modelVariants);
+        finally
+        {
+            ArrayPool<VariantModel>.Shared.Return(modelVariants);
+        }
 
         return mesh.Drain();
     }
@@ -73,7 +78,10 @@ public sealed partial class BlockMeshGenerator
 
     private async Task GenerateBlockMesh(VariantModel modelVariant, BlockState? blockState, MeshData.Builder mesh)
     {
-        var model = _resourcePack.GetModel(modelVariant.Model);
+        if (!_resourcePack.TryGetModel(modelVariant.Model, out var model))
+        {
+            return;
+        }
 
         switch (model.BuiltInInfo)
         {
@@ -93,7 +101,12 @@ public sealed partial class BlockMeshGenerator
                             actualTexture = resolvedTexture;
                         }
 
-                        using var image = await _resourcePack.GetTextureImageAsync(actualTexture);
+                        if (string.IsNullOrEmpty(actualTexture) || actualTexture.StartsWith('#'))
+                        {
+                            continue;
+                        }
+
+                        using var image = await _resourcePack.TryGetTextureImageAsync(actualTexture);
                         if (image is null)
                         {
                             continue;
@@ -182,7 +195,17 @@ public sealed partial class BlockMeshGenerator
                 var actualTexture = face.Texture;
                 while (actualTexture.StartsWith('#') && model.Textures is not null)
                 {
-                    model.Textures.TryGetValue(actualTexture[1..], out actualTexture!);
+                    if (!model.Textures.TryGetValue(actualTexture[1..], out var resolvedTexture))
+                    {
+                        break;
+                    }
+
+                    actualTexture = resolvedTexture;
+                }
+
+                if (string.IsNullOrEmpty(actualTexture) || actualTexture.StartsWith('#'))
+                {
+                    continue;
                 }
 
                 var primitive = mesh.GetPrimitive(actualTexture);
