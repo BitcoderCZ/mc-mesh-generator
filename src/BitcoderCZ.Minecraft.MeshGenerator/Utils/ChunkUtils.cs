@@ -3,6 +3,7 @@
 // </copyright>
 
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using BitcoderCZ.Maths.Vectors;
@@ -18,6 +19,8 @@ internal static class ChunkUtils
     public const int SubChunkSize = 16;
 
     public static readonly int[] EmptySubChunk = new int[Width * SubChunkSize * Width];
+
+    public static readonly ushort[] EmptySubChunkUShort = new ushort[Width * SubChunkSize * Width];
 
     public static readonly FrozenSet<string> InvisibleBlocks = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -35,7 +38,7 @@ internal static class ChunkUtils
 
     public static int[] ReadBlockData(TagLongArray nbt)
     {
-        if (nbt.Value.Length == 0)
+        if (nbt.Value.Length is 0)
         {
             return EmptySubChunk;
         }
@@ -75,6 +78,47 @@ internal static class ChunkUtils
                 }
 
                 resultData[dataIndex++] = (int)((value >> (j * bits)) & mask);
+            }
+        }
+
+        return resultData;
+    }
+
+    public static ushort[] ReadBlockDataUShortPooled(ReadOnlySpan<byte> rawLongBytes, int longCount)
+    {
+        if (longCount is 0)
+        {
+            return EmptySubChunkUShort;
+        }
+
+        var resultData = ArrayPool<ushort>.Shared.Rent(Width * SubChunkSize * Width);
+
+        var bits = 4;
+        for (var i = 4; i <= 64; i++)
+        {
+            var candidateValuesPerLong = 64 / i;
+            var expectedLength = (4096 + candidateValuesPerLong - 1) / candidateValuesPerLong;
+
+            if (expectedLength == longCount)
+            {
+                bits = i;
+                break;
+            }
+        }
+
+        var valuesPerLong = 64 / bits;
+        var mask = (1L << bits) - 1;
+        var dataIndex = 0;
+
+        for (var i = 0; i < longCount; i++)
+        {
+            var value = BinaryPrimitives.ReadInt64BigEndian(rawLongBytes.Slice(i * 8, 8));
+
+            var remaining = 4096 - dataIndex;
+            var count = valuesPerLong < remaining ? valuesPerLong : remaining;
+            for (var j = 0; j < count; j++)
+            {
+                resultData[dataIndex++] = (ushort)((value >> (j * bits)) & mask);
             }
         }
 

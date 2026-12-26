@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Diagnostics;
@@ -33,6 +34,8 @@ public sealed class ResourcePack
     private readonly FrozenDictionary<string, HashSet<string>> _variantPropertySchema;
     private readonly FrozenDictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> _blockStatesVariant;
     private readonly FrozenDictionary<string, ImmutableArray<MultipartCase>> _blockStatesMultipart;
+    private readonly ConcurrentDictionary<string, byte[]?> _textureDataCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _hasTextureCache = new(StringComparer.Ordinal);
 
     private ResourcePack(string name, DirectoryInfo rootDir, FrozenDictionary<string, BlockModel> blockModels, FrozenDictionary<string, BedrockGeoModel> entityGeoModels, FrozenDictionary<string, HashSet<string>> variantPropertySchema, FrozenDictionary<BlockState, (BSVBuffer Buffer, int TotalWeight)> blockStatesVariant, FrozenDictionary<string, ImmutableArray<MultipartCase>> blockStatesMultipart)
     {
@@ -134,9 +137,23 @@ public sealed class ResourcePack
                                 var state = BlockState.CreateNoCopy(blockName, props);
 
                                 var totalWeight = 0;
-                                foreach (var item in variant.Value)
+                                for (var i = 0; i < variant.Value.Length; i++)
                                 {
-                                    totalWeight += item.Weight;
+                                    var variantModel = variant.Value[i];
+                                    totalWeight += variantModel.Weight;
+                                    var normalized = NormalizeModelName(variantModel.Model);
+                                    if (!ReferenceEquals(normalized, variantModel.Model))
+                                    {
+                                        variant.Value[i] = new VariantModel
+                                        {
+                                            Model = normalized,
+                                            RotationX = variantModel.RotationX,
+                                            RotationY = variantModel.RotationY,
+                                            RotationZ = variantModel.RotationZ,
+                                            UVLock = variantModel.UVLock,
+                                            Weight = variantModel.Weight,
+                                        };
+                                    }
                                 }
 
                                 blockStatesVariant[state] = (ImmutableInlineArray.Create<BSVBufferArray, VariantModel>(variant.Value), totalWeight);
@@ -148,9 +165,23 @@ public sealed class ResourcePack
                             foreach (var @case in json.Multipart)
                             {
                                 var totalWeight = 0;
-                                foreach (var item in @case.Apply)
+                                for (var i = 0; i < @case.Apply.Count; i++)
                                 {
+                                    var item = @case.Apply[i];
                                     totalWeight += item.Weight;
+                                    var normalized = NormalizeModelName(item.Model);
+                                    if (!ReferenceEquals(normalized, item.Model))
+                                    {
+                                        @case.Apply[i] = new VariantModel
+                                        {
+                                            Model = normalized,
+                                            RotationX = item.RotationX,
+                                            RotationY = item.RotationY,
+                                            RotationZ = item.RotationZ,
+                                            UVLock = item.UVLock,
+                                            Weight = item.Weight,
+                                        };
+                                    }
                                 }
 
                                 ImmutableArray<ImmutableArray<KeyValuePair<string, MPSBuffer>>> conditions = default;
@@ -503,84 +534,136 @@ public sealed class ResourcePack
         }
 
         return resultLength;
+    }
 
-        static VariantModel PickRandomVariant<TCollection>(TCollection variants, int totalWeight, Random rng)
-            where TCollection : IReadOnlyList<VariantModel>
+    internal bool TryGetVariantGroups(BlockState blockState, List<(IReadOnlyList<VariantModel> Variants, int TotalWeight)> groups)
+    {
+        if (_variantPropertySchema.TryGetValue(blockState.BlockId, out var propertySchema))
         {
-            if (variants.Count is 1)
+            if (blockState.PropertyCount == propertySchema.Count && _blockStatesVariant.TryGetValue(blockState, out var variant))
             {
-                return variants[0];
-            }
-
-            var r = rng.NextSingle() * totalWeight;
-
-            var cumulative = 0f;
-            foreach (var variant in variants)
-            {
-                cumulative += variant.Weight;
-                if (r < cumulative)
-                {
-                    return variant;
-                }
-            }
-
-            return variants[^1];
-        }
-
-        static bool DoesConditionMatch(MultipartCaseCondition condition, BlockState blockState)
-        {
-            if (condition.Conditions.IsDefaultOrEmpty)
-            {
+                groups.Add((variant.Buffer, variant.TotalWeight));
                 return true;
             }
 
-            foreach (var andGroup in condition.Conditions.AsSpan())
+            if (propertySchema.Count is 0 && _blockStatesVariant.TryGetValue(new BlockState(blockState.BlockId), out variant))
             {
-                if (AndGroupMatches(andGroup, blockState))
+                groups.Add((variant.Buffer, variant.TotalWeight));
+                return true;
+            }
+
+            var propertiesArray = ArrayPool<KeyValuePair<string, string>>.Shared.Rent(propertySchema.Count);
+            var propertiesArrayLength = 0;
+            foreach (var item in blockState.Properties)
+            {
+                if (propertySchema.Contains(item.Key))
                 {
-                    return true;
+                    propertiesArray[propertiesArrayLength++] = item;
                 }
             }
 
+            var found = _blockStatesVariant.TryGetValue(BlockState.CreateNoCopy(blockState.BlockId, propertiesArray, propertiesArrayLength), out variant);
+            ArrayPool<KeyValuePair<string, string>>.Shared.Return(propertiesArray);
+            if (found)
+            {
+                groups.Add((variant.Buffer, variant.TotalWeight));
+                return true;
+            }
+        }
+
+        if (!_blockStatesMultipart.TryGetValue(blockState.BlockId, out var multipart))
+        {
             return false;
         }
 
-        static bool AndGroupMatches(ImmutableArray<KeyValuePair<string, MPSBuffer>> andGroup, BlockState blockState)
+        var startCount = groups.Count;
+        foreach (var item in multipart)
         {
-            foreach (var requirement in andGroup.AsSpan())
+            if (item.When is null || DoesConditionMatch(item.When.Value, blockState))
             {
-                var targetProperty = requirement.Key;
-                var allowedValues = requirement.Value;
-
-                if (!StateSatisfiesRequirement(blockState, targetProperty, allowedValues))
-                {
-                    return false;
-                }
+                groups.Add((item.Apply, item.TotalWeight));
             }
+        }
 
+        return groups.Count > startCount;
+    }
+
+    private static VariantModel PickRandomVariant<TCollection>(TCollection variants, int totalWeight, Random rng)
+        where TCollection : IReadOnlyList<VariantModel>
+    {
+        if (variants.Count is 1)
+        {
+            return variants[0];
+        }
+
+        var r = rng.NextSingle() * totalWeight;
+
+        var cumulative = 0f;
+        foreach (var variant in variants)
+        {
+            cumulative += variant.Weight;
+            if (r < cumulative)
+            {
+                return variant;
+            }
+        }
+
+        return variants[^1];
+    }
+
+    private static bool DoesConditionMatch(MultipartCaseCondition condition, BlockState blockState)
+    {
+        if (condition.Conditions.IsDefaultOrEmpty)
+        {
             return true;
         }
 
-        static bool StateSatisfiesRequirement(BlockState blockState, string key, MPSBuffer allowedValues)
+        foreach (var andGroup in condition.Conditions.AsSpan())
         {
-            foreach (var property in blockState.Properties)
+            if (AndGroupMatches(andGroup, blockState))
             {
-                if (property.Key == key)
-                {
-                    for (var i = 0; i < allowedValues.Count; i++)
-                    {
-                        if (allowedValues[i] == property.Value)
-                        {
-                            return true;
-                        }
-                    }
-
-                    return false;
-                }
+                return true;
             }
-
-            return false;
         }
+
+        return false;
+    }
+
+    private static bool AndGroupMatches(ImmutableArray<KeyValuePair<string, MPSBuffer>> andGroup, BlockState blockState)
+    {
+        foreach (var requirement in andGroup.AsSpan())
+        {
+            var targetProperty = requirement.Key;
+            var allowedValues = requirement.Value;
+
+            if (!StateSatisfiesRequirement(blockState, targetProperty, allowedValues))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool StateSatisfiesRequirement(BlockState blockState, string key, MPSBuffer allowedValues)
+    {
+        foreach (var property in blockState.Properties)
+        {
+            if (property.Key == key)
+            {
+                for (var i = 0; i < allowedValues.Count; i++)
+                {
+                    if (allowedValues[i] == property.Value)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -648,6 +731,18 @@ public sealed class ResourcePack
     /// <returns><see langword="true"/> if the texture exists; otherwise, <see langword="false"/>.</returns>
     public bool HasTexture(string name)
     {
+        if (_hasTextureCache.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        var exists = HasTextureCore(name);
+        _hasTextureCache.TryAdd(name, exists);
+        return exists;
+    }
+
+    private bool HasTextureCore(string name)
+    {
         var @namespace = "minecraft";
         var path = name;
 
@@ -683,6 +778,18 @@ public sealed class ResourcePack
     /// <param name="cancellationToken">A <see cref="CancellationToken"/>.</param>
     /// <returns>The task object representing the asynchronous operation.</returns>
     public async Task<byte[]?> TryGetTextureDataAsync(string name, CancellationToken cancellationToken = default)
+    {
+        if (_textureDataCache.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        var data = await LoadTextureDataAsync(name, cancellationToken);
+        _textureDataCache.TryAdd(name, data);
+        return data;
+    }
+
+    private async Task<byte[]?> LoadTextureDataAsync(string name, CancellationToken cancellationToken)
     {
         // Extract namespace from texture, defaulting to "minecraft"
         var @namespace = "minecraft";

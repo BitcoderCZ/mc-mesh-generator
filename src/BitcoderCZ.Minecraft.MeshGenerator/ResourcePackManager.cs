@@ -138,6 +138,20 @@ public sealed class ResourcePackManager : IReadOnlyList<ResourcePack>
         return false;
     }
 
+    internal bool TryGetVariantGroups(BlockState blockState, List<(IReadOnlyList<VariantModel> Variants, int TotalWeight)> groups)
+    {
+        groups.Clear();
+        for (var i = 0; i < _packs.Length; i++)
+        {
+            if (_packs[i].TryGetVariantGroups(blockState, groups))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Gets a <see cref="BlockModel"/> by name.
     /// </summary>

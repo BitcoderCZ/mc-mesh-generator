@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Numerics;
@@ -39,8 +38,6 @@ public sealed class WorldMeshGenerator
         _resourcePack = resourcePackManager;
     }
 
-    private delegate BlockState? GetBlockAtPos<TState>(int3 position, ref TState state);
-
     /// <summary>
     /// Generates mesh from a world directory.
     /// </summary>
@@ -62,29 +59,50 @@ public sealed class WorldMeshGenerator
 
         cacheRegionsProgress?.Report(new ProgressReport(0.00, null));
 
-        var regionIndex = 0;
-        foreach (var regionPath in regionFiles)
+        var decompressedBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        ZLibDecoder? zlibDecoder = null;
+        GZipDecoder? gzipDecoder = null;
+        try
         {
-            var regionFile = new FileInfo(regionPath);
-            using var entryStream = regionFile.OpenRead();
-            var regionData = GC.AllocateUninitializedArray<byte>(checked((int)regionFile.Length));
-            await entryStream.ReadExactlyAsync(regionData, cancellationToken);
-
-            CacheRegion(regionData, RegionUtils.PathToPos(regionFile.FullName), subChunkCache);
-
-            regionIndex++;
-
-            var currentPercentage = (int)((double)regionIndex / regionFiles.Length * 100);
-            if (currentPercentage != lastReportedPercentage)
+            var regionIndex = 0;
+            foreach (var regionPath in regionFiles)
             {
-                cacheRegionsProgress?.Report(new ProgressReport((double)regionIndex / regionFiles.Length, null));
+                var regionFile = new FileInfo(regionPath);
+                var regionLength = checked((int)regionFile.Length);
+                var regionData = ArrayPool<byte>.Shared.Rent(regionLength);
+                try
+                {
+                    using var entryStream = regionFile.OpenRead();
+                    await entryStream.ReadExactlyAsync(regionData.AsMemory(0, regionLength), cancellationToken);
+
+                    CacheRegion(regionData.AsSpan(0, regionLength), RegionUtils.PathToPos(regionFile.FullName), subChunkCache, ref decompressedBuffer, ref zlibDecoder, ref gzipDecoder);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(regionData);
+                }
+
+                regionIndex++;
+
+                var currentPercentage = (int)((double)regionIndex / regionFiles.Length * 100);
+                if (currentPercentage != lastReportedPercentage)
+                {
+                    cacheRegionsProgress?.Report(new ProgressReport((double)regionIndex / regionFiles.Length, null));
+                }
+
+                lastReportedPercentage = currentPercentage;
             }
 
-            lastReportedPercentage = currentPercentage;
+            var processChunksProgress = progress?.WrapRange(0.90, 0.98);
+            ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
         }
-
-        var processChunksProgress = progress?.WrapRange(0.90, 0.98);
-        ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
+        finally
+        {
+            ReturnSubChunkBuffers(subChunkCache);
+            ArrayPool<byte>.Shared.Return(decompressedBuffer);
+            zlibDecoder?.Dispose();
+            gzipDecoder?.Dispose();
+        }
 
         var entitiesDir = Path.Combine(path, "entities");
         if (Directory.Exists(entitiesDir))
@@ -98,11 +116,19 @@ public sealed class WorldMeshGenerator
                     continue;
                 }
 
-                using var entryStream = regionFile.OpenRead();
-                var regionData = GC.AllocateUninitializedArray<byte>(checked((int)regionFile.Length));
-                await entryStream.ReadExactlyAsync(regionData, cancellationToken);
+                var regionLength = checked((int)regionFile.Length);
+                var regionData = ArrayPool<byte>.Shared.Rent(regionLength);
+                try
+                {
+                    using var entryStream = regionFile.OpenRead();
+                    await entryStream.ReadExactlyAsync(regionData.AsMemory(0, regionLength), cancellationToken);
 
-                ProcessEntityRegion(regionData, entityGenerator, worldOffset, mesh);
+                    ProcessEntityRegion(regionData.AsMemory(0, regionLength), entityGenerator, worldOffset, mesh);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(regionData);
+                }
             }
         }
 
@@ -149,30 +175,51 @@ public sealed class WorldMeshGenerator
         cacheRegionsProgress?.Report(new ProgressReport(0.00, null));
 
         var regionIndex = 0;
-        foreach (var entry in worldDataZip.Entries)
+        var decompressedBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        ZLibDecoder? zlibDecoder = null;
+        GZipDecoder? gzipDecoder = null;
+        try
         {
-            if (entry.FullName.StartsWith("region", StringComparison.Ordinal) && !(entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')))
+            foreach (var entry in worldDataZip.Entries)
             {
-                using var entryStream = await entry.OpenAsync(cancellationToken);
-                var regionData = GC.AllocateUninitializedArray<byte>(checked((int)entry.Length));
-                await entryStream.ReadExactlyAsync(regionData, cancellationToken);
-
-                CacheRegion(regionData, RegionUtils.PathToPos(entry.FullName), subChunkCache);
-
-                regionIndex++;
-
-                var currentPercentage = (int)((double)regionIndex / regionCount * 100);
-                if (currentPercentage != lastReportedPercentage)
+                if (entry.FullName.StartsWith("region", StringComparison.Ordinal) && !(entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')))
                 {
-                    cacheRegionsProgress?.Report(new ProgressReport((double)regionIndex / regionCount, null));
+                    var regionLength = checked((int)entry.Length);
+                    var regionData = ArrayPool<byte>.Shared.Rent(regionLength);
+                    try
+                    {
+                        using var entryStream = await entry.OpenAsync(cancellationToken);
+                        await entryStream.ReadExactlyAsync(regionData.AsMemory(0, regionLength), cancellationToken);
+
+                        CacheRegion(regionData.AsSpan(0, regionLength), RegionUtils.PathToPos(entry.FullName), subChunkCache, ref decompressedBuffer, ref zlibDecoder, ref gzipDecoder);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(regionData);
+                    }
+
+                    regionIndex++;
+
+                    var currentPercentage = (int)((double)regionIndex / regionCount * 100);
+                    if (currentPercentage != lastReportedPercentage)
+                    {
+                        cacheRegionsProgress?.Report(new ProgressReport((double)regionIndex / regionCount, null));
+                    }
+
+                    lastReportedPercentage = currentPercentage;
                 }
-
-                lastReportedPercentage = currentPercentage;
             }
-        }
 
-        var processChunksProgress = progress?.WrapRange(0.90, 0.98);
-        ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
+            var processChunksProgress = progress?.WrapRange(0.90, 0.98);
+            ProcessChunks(subChunkCache, mesh, worldOffset, processChunksProgress);
+        }
+        finally
+        {
+            ReturnSubChunkBuffers(subChunkCache);
+            ArrayPool<byte>.Shared.Return(decompressedBuffer);
+            zlibDecoder?.Dispose();
+            gzipDecoder?.Dispose();
+        }
 
         var entityGenerator = new EntityMeshGenerator(_resourcePack);
         foreach (var entry in worldDataZip.Entries)
@@ -181,11 +228,19 @@ public sealed class WorldMeshGenerator
                 && entry.FullName.EndsWith(".mca", StringComparison.Ordinal)
                 && entry.Length >= RegionUtils.HeaderLength)
             {
-                using var entryStream = await entry.OpenAsync(cancellationToken);
-                var regionData = GC.AllocateUninitializedArray<byte>(checked((int)entry.Length));
-                await entryStream.ReadExactlyAsync(regionData, cancellationToken);
+                var regionLength = checked((int)entry.Length);
+                var regionData = ArrayPool<byte>.Shared.Rent(regionLength);
+                try
+                {
+                    using var entryStream = await entry.OpenAsync(cancellationToken);
+                    await entryStream.ReadExactlyAsync(regionData.AsMemory(0, regionLength), cancellationToken);
 
-                ProcessEntityRegion(regionData, entityGenerator, worldOffset, mesh);
+                    ProcessEntityRegion(regionData.AsMemory(0, regionLength), entityGenerator, worldOffset, mesh);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(regionData);
+                }
             }
         }
 
@@ -194,7 +249,18 @@ public sealed class WorldMeshGenerator
         return mesh.Drain();
     }
 
-    private static void ProcessEntityRegion(byte[] regionData, EntityMeshGenerator entityGenerator, int3 worldOffset, MeshData.Builder mesh)
+    private static void ReturnSubChunkBuffers(Dictionary<int3, CachedSubChunk> subChunkCache)
+    {
+        foreach (var subChunk in subChunkCache.Values)
+        {
+            if (!ReferenceEquals(subChunk.Blocks, ChunkUtils.EmptySubChunkUShort))
+            {
+                ArrayPool<ushort>.Shared.Return(subChunk.Blocks);
+            }
+        }
+    }
+
+    private static void ProcessEntityRegion(ReadOnlyMemory<byte> regionData, EntityMeshGenerator entityGenerator, int3 worldOffset, MeshData.Builder mesh)
     {
         foreach (var localPosition in RegionUtils.GetChunkPositions(regionData))
         {
@@ -219,10 +285,37 @@ public sealed class WorldMeshGenerator
         progress?.Report(new ProgressReport(0.00, $"Processing chunks"));
         var lastReportedPercentage = 0;
 
+        var resolvedBlockCache = new Dictionary<BlockState, ResolvedPaletteEntry>();
+        var variantGroupsBuffer = new List<(IReadOnlyList<VariantModel> Variants, int TotalWeight)>(8);
+        var facesBuffer = new List<PrecomputedFace>(16);
+
+        foreach (var subChunk in subChunkCache.Values)
+        {
+            var palette = subChunk.Palette;
+            var resolved = new ResolvedPaletteEntry[palette.Length];
+            var hasVisible = false;
+            for (var i = 0; i < palette.Length; i++)
+            {
+                var entry = ResolveBlockState(palette[i], resolvedBlockCache, variantGroupsBuffer, facesBuffer);
+                resolved[i] = entry;
+                if (!entry.IsInvisible)
+                {
+                    hasVisible = true;
+                }
+            }
+
+            subChunk.ResolvedPalette = resolved;
+            subChunk.HasVisibleBlocks = hasVisible;
+        }
+
         var chunkIndex = 0;
         foreach (var subChunk in subChunkCache.Values)
         {
-            ProcessCachedSubChunk(subChunk, subChunkCache, mesh, worldOffset);
+            if (subChunk.HasVisibleBlocks)
+            {
+                ProcessCachedSubChunk(subChunk, subChunkCache, mesh, worldOffset);
+            }
+
             chunkIndex++;
 
             var currentPercentage = (int)((double)chunkIndex / subChunkCache.Count * 100);
@@ -235,167 +328,81 @@ public sealed class WorldMeshGenerator
         }
     }
 
-    private static void CacheRegion(byte[] regionData, int2 regionPosition, Dictionary<int3, CachedSubChunk> cache)
+    private ResolvedPaletteEntry ResolveBlockState(
+        BlockState blockState,
+        Dictionary<BlockState, ResolvedPaletteEntry> cache,
+        List<(IReadOnlyList<VariantModel> Variants, int TotalWeight)> variantGroupsBuffer,
+        List<PrecomputedFace> facesBuffer)
     {
-        foreach (var localPosition in RegionUtils.GetChunkPositions(regionData))
+        if (cache.TryGetValue(blockState, out var cached))
         {
-            var chunkNBT = RegionUtils.ReadChunkNTB(regionData, localPosition);
-            var chunkPos = RegionUtils.LocalToChunk(localPosition, regionPosition);
+            return cached;
+        }
 
-            // https://minecraft.wiki/w/Chunk_format
-            foreach (var item in ((TagList)chunkNBT.DocumentRoot["sections"]).Value)
+        var blockName = blockState.BlockId;
+        var isInvisible = ChunkUtils.InvisibleBlocks.Contains(blockName);
+        if (isInvisible)
+        {
+            var entry = new ResolvedPaletteEntry(blockState, isInvisible: true, isFluid: false, fullOpaqueMask: 0, variantGroups: null);
+            cache[blockState] = entry;
+            return entry;
+        }
+
+        var isFluid = blockName is "minecraft:water" or "minecraft:lava" or "fountain:mud";
+        if (isFluid)
+        {
+            var entry = new ResolvedPaletteEntry(blockState, isInvisible: false, isFluid: true, fullOpaqueMask: 0, variantGroups: null);
+            cache[blockState] = entry;
+            return entry;
+        }
+
+        PrecomputedVariantGroup[]? precomputedGroups = null;
+        byte opaqueMask = 0;
+
+        if (_resourcePack.TryGetVariantGroups(blockState, variantGroupsBuffer))
+        {
+            var groupCount = variantGroupsBuffer.Count;
+            precomputedGroups = new PrecomputedVariantGroup[groupCount];
+            var representativeVariants = new VariantModel[groupCount];
+
+            for (var i = 0; i < groupCount; i++)
             {
-                var subChunkNBT = (TagCompound)item;
-                if (!subChunkNBT.Contains("block_states"))
+                var (variants, totalWeight) = variantGroupsBuffer[i];
+                representativeVariants[i] = variants[0];
+
+                var precomputedVariants = new PrecomputedVariant[variants.Count];
+                for (var j = 0; j < variants.Count; j++)
                 {
-                    continue;
+                    precomputedVariants[j] = BuildPrecomputedVariant(variants[j], facesBuffer);
                 }
 
-                var blockStates = (TagCompound)subChunkNBT["block_states"];
-                if (!blockStates.Contains("palette"))
-                {
-                    continue;
-                }
+                precomputedGroups[i] = new PrecomputedVariantGroup(precomputedVariants, totalWeight);
+            }
 
-                var subChunkCoord = new int3(chunkPos.X, ((TagByte)subChunkNBT["Y"]).Value, chunkPos.Y);
-
-                var blocks = blockStates.Contains("data")
-                    ? ChunkUtils.ReadBlockData((TagLongArray)blockStates["data"])
-                    : ChunkUtils.EmptySubChunk;
-
-                cache[subChunkCoord] = new CachedSubChunk
-                {
-                    Palette = (TagList)blockStates["palette"],
-                    Blocks = blocks,
-                    ChunkPosition = subChunkCoord
-                };
+            if (!blockName.ContainsAny(FullAndOpaqueBlocks))
+            {
+                opaqueMask = ComputeFullOpaqueMask(representativeVariants);
             }
         }
+
+        var result = new ResolvedPaletteEntry(blockState, isInvisible: false, isFluid: false, fullOpaqueMask: opaqueMask, variantGroups: precomputedGroups);
+        cache[blockState] = result;
+        return result;
     }
 
-    private static BlockState? GetBlockAtPosImpl(int3 queryWorldPos, ref GetBlockAtPosState state)
+    private PrecomputedVariant BuildPrecomputedVariant(VariantModel modelVariant, List<PrecomputedFace> facesBuffer)
     {
-        var rawBlockPos = queryWorldPos - state.Offset;
-
-        var targetSubChunkCoord = new int3(
-            (int)float.Floor((float)rawBlockPos.X / ChunkUtils.Width),
-            (int)float.Floor((float)rawBlockPos.Y / ChunkUtils.SubChunkSize),
-            (int)float.Floor((float)rawBlockPos.Z / ChunkUtils.Width)
-        );
-
-        if (!state.Cache.TryGetValue(targetSubChunkCoord, out var targetSubChunk))
-        {
-            return null;
-        }
-
-        var localPos = rawBlockPos - (targetSubChunkCoord * ChunkUtils.SubChunkSize);
-        var targetIndex = localPos.X + localPos.Z * ChunkUtils.Width + localPos.Y * ChunkUtils.Width * ChunkUtils.Width;
-        var targetBlockIndex = targetSubChunk.Blocks[targetIndex];
-
-        return ChunkUtils.TagToBlockStateVisibleFromPool((TagCompound)targetSubChunk.Palette.Value[targetBlockIndex]);
-    }
-
-    private void ProcessCachedSubChunk(CachedSubChunk subChunk, Dictionary<int3, CachedSubChunk> cache, MeshData.Builder mesh, int3 offset)
-    {
-        var foundVisibleBlock = false;
-        foreach (var entry in subChunk.Palette.Value)
-        {
-            if (!ChunkUtils.InvisibleBlocks.Contains(((TagString)((TagCompound)entry)["Name"]).Value))
-            {
-                foundVisibleBlock = true;
-                break;
-            }
-        }
-
-        if (!foundVisibleBlock)
-        {
-            return;
-        }
-
-        var chunkBlockPosition = subChunk.ChunkPosition * ChunkUtils.SubChunkSize;
-        var blockPosition = int3.Zero;
-
-        var propertiesArray = ArrayPool<KeyValuePair<string, string>>.Shared.Rent(64);
-        var modelVariants = ArrayPool<VariantModel>.Shared.Rent(64);
-
-        var state = new GetBlockAtPosState(cache, offset);
-
-        Action<BlockState> disposeBlockState = static blockState => ArrayPool<KeyValuePair<string, string>>.Shared.Return(blockState._properties);
-
-        foreach (var blockIndex in subChunk.Blocks)
-        {
-            var paletteEntry = (TagCompound)subChunk.Palette.Value[blockIndex];
-            var blockName = ((TagString)paletteEntry["Name"]).Value;
-
-            if (!ChunkUtils.InvisibleBlocks.Contains(blockName))
-            {
-                var currentWorldPos = chunkBlockPosition + blockPosition + offset;
-
-                if (blockName is "minecraft:water" or "minecraft:lava" or "fountain:mud")
-                {
-                    mesh.RegisterBlock(currentWorldPos);
-                    GenerateFluidMesh(blockName, paletteEntry, currentWorldPos, mesh, ref state, GetBlockAtPosImpl, disposeBlockState);
-                    goto incrementPos;
-                }
-
-                var propertiesArrayLength = 0;
-                if (paletteEntry.Value.TryGetValue("Properties", out var propertiesTag))
-                {
-                    foreach (var tag in ((TagCompound)propertiesTag).Value)
-                    {
-                        if (propertiesArrayLength >= propertiesArray.Length)
-                        {
-                            ArrayPool<KeyValuePair<string, string>>.Shared.Return(propertiesArray);
-                            propertiesArray = ArrayPool<KeyValuePair<string, string>>.Shared.Rent(propertiesArray.Length * 2);
-                        }
-
-                        propertiesArray[propertiesArrayLength++] = new(tag.Name, ((TagString)tag).Value);
-                    }
-                }
-
-                var blockState = BlockState.CreateNoCopy(blockName, propertiesArray, propertiesArrayLength);
-                if (!_resourcePack.TryGetModelVariants(blockState, _rng, modelVariants, out var modelVariantsLength))
-                {
-                    goto incrementPos;
-                }
-
-                mesh.RegisterBlock(currentWorldPos);
-
-                foreach (var modelVariant in modelVariants.AsSpan(0, modelVariantsLength))
-                {
-                    GenerateBlockMesh(modelVariant, currentWorldPos, mesh, ref state, GetBlockAtPosImpl, disposeBlockState);
-                }
-            }
-
-        incrementPos:
-            blockPosition.X++;
-            if (blockPosition.X >= ChunkUtils.Width)
-            {
-                blockPosition.X = 0;
-                blockPosition.Z++;
-                if (blockPosition.Z >= ChunkUtils.Width)
-                {
-                    blockPosition.Z = 0;
-                    blockPosition.Y++;
-                }
-            }
-        }
-
-        Debug.Assert(blockPosition == new int3(0, ChunkUtils.SubChunkSize, 0));
-
-        ArrayPool<KeyValuePair<string, string>>.Shared.Return(propertiesArray);
-        ArrayPool<VariantModel>.Shared.Return(modelVariants);
-    }
-
-    private void GenerateBlockMesh<TState>(VariantModel modelVariant, int3 blockPosition, MeshData.Builder mesh, ref TState state, GetBlockAtPos<TState> getBlockAtPos, Action<BlockState> disposeBlockState)
-        where TState : struct
-    {
+        facesBuffer.Clear();
         if (!_resourcePack.TryGetModel(modelVariant.Model, out var model))
         {
-            return;
+            return new PrecomputedVariant([], modelVariant.Weight);
         }
 
         var variantTransform = GeneratorUtils.CreateVariantTransform(modelVariant);
+        var hasVariantRotation = modelVariant is not { RotationX: 0, RotationY: 0, RotationZ: 0 };
+
+        Span<Vector3> corners = stackalloc Vector3[4];
+        Span<Vector2> uvs = stackalloc Vector2[4];
 
         foreach (var element in model.Elements)
         {
@@ -408,35 +415,10 @@ public sealed class WorldMeshGenerator
             for (var i = 0; i < 6; i++)
             {
                 var direction = (Direction)i;
-
-                var face = element.Faces[(int)direction];
-
+                var face = element.Faces[i];
                 if (face is null)
                 {
                     continue;
-                }
-
-                if (face.CullFace.HasValue)
-                {
-                    // Rotate the defined cull direction based on the variant's transform
-                    var cullNormal = GeneratorUtils.GetDirectionVector3(face.CullFace.Value);
-                    var rotatedNormal = Vector3.TransformNormal(cullNormal, variantTransform);
-                    var actualCullDir = GeneratorUtils.GetClosestDirection(rotatedNormal);
-
-                    var neighborPos = blockPosition + GeneratorUtils.GetDirectionOffset(actualCullDir);
-
-                    var neighbor = getBlockAtPos(neighborPos, ref state);
-                    if (neighbor is not null)
-                    {
-                        // todo: compute faceGrid for this face too, cull if they are equal
-                        if (IsBlockFullAndOpaque(neighbor.Value, (Direction)((int)actualCullDir ^ 1)))
-                        {
-                            disposeBlockState(neighbor.Value);
-                            continue;
-                        }
-
-                        disposeBlockState(neighbor.Value);
-                    }
                 }
 
                 var actualTexture = face.Texture;
@@ -455,23 +437,429 @@ public sealed class WorldMeshGenerator
                     continue;
                 }
 
-                var primitive = mesh.GetPrimitive(actualTexture);
+                sbyte actualCullDirection = -1;
+                if (face.CullFace.HasValue)
+                {
+                    var cullDirection = face.CullFace.Value;
+                    if (hasVariantRotation)
+                    {
+                        var cullNormal = GeneratorUtils.GetDirectionVector3(cullDirection);
+                        var rotatedNormal = Vector3.TransformNormal(cullNormal, variantTransform);
+                        cullDirection = GeneratorUtils.GetClosestDirection(rotatedNormal);
+                    }
 
-                GeneratorUtils.BuildFace(blockPosition, direction, from, to, face, finalTransform, modelVariant.UVLock, primitive);
+                    actualCullDirection = (sbyte)cullDirection;
+                }
+
+                GeneratorUtils.GetFaceVertices(direction, from, to, corners, out var rawNormal);
+                GeneratorUtils.CalculateUVs(face.UV, face.Rotation, uvs);
+
+                var vertex0 = Vector3.Transform(corners[0], finalTransform);
+                var vertex1 = Vector3.Transform(corners[1], finalTransform);
+                var vertex2 = Vector3.Transform(corners[2], finalTransform);
+                var vertex3 = Vector3.Transform(corners[3], finalTransform);
+                var normal = Vector3.Normalize(Vector3.TransformNormal(rawNormal, finalTransform));
+
+                facesBuffer.Add(new PrecomputedFace(
+                    vertex0, vertex1, vertex2, vertex3,
+                    normal,
+                    uvs[0], uvs[1], uvs[2], uvs[3],
+                    actualCullDirection,
+                    actualTexture));
+            }
+        }
+
+        return new PrecomputedVariant(facesBuffer.Count is 0 ? [] : [.. facesBuffer], modelVariant.Weight);
+    }
+
+    private byte ComputeFullOpaqueMask(ReadOnlySpan<VariantModel> modelVariants)
+    {
+        byte mask = 0;
+        for (var i = 0; i < 6; i++)
+        {
+            if (IsFaceFullAndOpaque(modelVariants, (Direction)i))
+            {
+                mask |= (byte)(1 << i);
+            }
+        }
+
+        return mask;
+    }
+
+    private static void CacheRegion(
+        ReadOnlySpan<byte> regionData,
+        int2 regionPosition,
+        Dictionary<int3, CachedSubChunk> cache,
+        ref byte[] decompressedBuffer,
+        ref ZLibDecoder? zlibDecoder,
+        ref GZipDecoder? gzipDecoder)
+    {
+        var propertiesBuffer = new List<KeyValuePair<string, string>>(8);
+
+        for (var z = 0; z < RegionUtils.RegionSize; z++)
+        {
+            for (var x = 0; x < RegionUtils.RegionSize; x++)
+            {
+                var localPosition = new int2(x, z);
+                if (!RegionUtils.ContainsChunk(regionData, localPosition))
+                {
+                    continue;
+                }
+
+                var chunkBytes = RegionUtils.DecompressChunkInto(regionData, localPosition, ref decompressedBuffer, ref zlibDecoder, ref gzipDecoder);
+                var chunkPosition = RegionUtils.LocalToChunk(localPosition, regionPosition);
+
+                ParseChunkSections(chunkBytes, chunkPosition, cache, propertiesBuffer);
             }
         }
     }
 
-    private void GenerateFluidMesh<TState>(
-         string blockName,
-         TagCompound paletteEntry,
+    private static void ParseChunkSections(ReadOnlySpan<byte> chunkBytes, int2 chunkPosition, Dictionary<int3, CachedSubChunk> cache, List<KeyValuePair<string, string>> propertiesBuffer)
+    {
+        var reader = new FastNbtReader(chunkBytes);
+        if (!reader.TryEnterRootCompound())
+        {
+            return;
+        }
+
+        while (true)
+        {
+            var tagType = reader.ReadByte();
+            if (tagType is FastNbtReader.TagEnd)
+            {
+                break;
+            }
+
+            var tagName = reader.ReadStringBytes();
+            if (tagType is FastNbtReader.TagList && tagName.SequenceEqual("sections"u8))
+            {
+                var elementType = reader.ReadByte();
+                var sectionCount = reader.ReadInt();
+                if (elementType is not FastNbtReader.TagCompound)
+                {
+                    for (var i = 0; i < sectionCount; i++)
+                    {
+                        reader.SkipPayload(elementType);
+                    }
+
+                    continue;
+                }
+
+                for (var i = 0; i < sectionCount; i++)
+                {
+                    ParseSection(ref reader, chunkPosition, cache, propertiesBuffer);
+                }
+
+                return;
+            }
+
+            reader.SkipPayload(tagType);
+        }
+    }
+
+    private static void ParseSection(ref FastNbtReader reader, int2 chunkPosition, Dictionary<int3, CachedSubChunk> cache, List<KeyValuePair<string, string>> propertiesBuffer)
+    {
+        sbyte sectionY = 0;
+        BlockState[]? palette = null;
+        ushort[]? blocks = null;
+
+        while (true)
+        {
+            var tagType = reader.ReadByte();
+            if (tagType is FastNbtReader.TagEnd)
+            {
+                break;
+            }
+
+            var tagName = reader.ReadStringBytes();
+            if (tagType is FastNbtReader.TagByte && tagName.SequenceEqual("Y"u8))
+            {
+                sectionY = reader.ReadSByte();
+            }
+            else if (tagType is FastNbtReader.TagCompound && tagName.SequenceEqual("block_states"u8))
+            {
+                ParseBlockStates(ref reader, out palette, out blocks, propertiesBuffer);
+            }
+            else
+            {
+                reader.SkipPayload(tagType);
+            }
+        }
+
+        if (palette is null)
+        {
+            if (blocks is not null && !ReferenceEquals(blocks, ChunkUtils.EmptySubChunkUShort))
+            {
+                ArrayPool<ushort>.Shared.Return(blocks);
+            }
+
+            return;
+        }
+
+        var subChunkCoord = new int3(chunkPosition.X, sectionY, chunkPosition.Y);
+        if (cache.TryGetValue(subChunkCoord, out var existing) && !ReferenceEquals(existing.Blocks, ChunkUtils.EmptySubChunkUShort))
+        {
+            ArrayPool<ushort>.Shared.Return(existing.Blocks);
+        }
+
+        cache[subChunkCoord] = new CachedSubChunk
+        {
+            Palette = palette,
+            Blocks = blocks ?? ChunkUtils.EmptySubChunkUShort,
+            ChunkPosition = subChunkCoord,
+        };
+    }
+
+    private static void ParseBlockStates(ref FastNbtReader reader, out BlockState[]? palette, out ushort[]? blocks, List<KeyValuePair<string, string>> propertiesBuffer)
+    {
+        palette = null;
+        blocks = null;
+
+        while (true)
+        {
+            var tagType = reader.ReadByte();
+            if (tagType is FastNbtReader.TagEnd)
+            {
+                break;
+            }
+
+            var tagName = reader.ReadStringBytes();
+            if (tagType is FastNbtReader.TagList && tagName.SequenceEqual("palette"u8))
+            {
+                var elementType = reader.ReadByte();
+                var count = reader.ReadInt();
+                if (elementType is not FastNbtReader.TagCompound)
+                {
+                    for (var i = 0; i < count; i++)
+                    {
+                        reader.SkipPayload(elementType);
+                    }
+
+                    continue;
+                }
+
+                palette = new BlockState[count];
+                for (var i = 0; i < count; i++)
+                {
+                    palette[i] = ParsePaletteEntry(ref reader, propertiesBuffer);
+                }
+            }
+            else if (tagType is FastNbtReader.TagLongArray && tagName.SequenceEqual("data"u8))
+            {
+                var rawBytes = reader.ReadLongArrayRawBytes(out var longCount);
+                blocks = ChunkUtils.ReadBlockDataUShortPooled(rawBytes, longCount);
+            }
+            else
+            {
+                reader.SkipPayload(tagType);
+            }
+        }
+    }
+
+    private static BlockState ParsePaletteEntry(ref FastNbtReader reader, List<KeyValuePair<string, string>> propertiesBuffer)
+    {
+        var name = string.Empty;
+        propertiesBuffer.Clear();
+
+        while (true)
+        {
+            var tagType = reader.ReadByte();
+            if (tagType is FastNbtReader.TagEnd)
+            {
+                break;
+            }
+
+            var tagName = reader.ReadStringBytes();
+            if (tagType is FastNbtReader.TagString && tagName.SequenceEqual("Name"u8))
+            {
+                name = reader.ReadString();
+            }
+            else if (tagType is FastNbtReader.TagCompound && tagName.SequenceEqual("Properties"u8))
+            {
+                while (true)
+                {
+                    var propertyType = reader.ReadByte();
+                    if (propertyType is FastNbtReader.TagEnd)
+                    {
+                        break;
+                    }
+
+                    var propertyKey = reader.ReadString();
+                    if (propertyType is FastNbtReader.TagString)
+                    {
+                        var propertyValue = reader.ReadString();
+                        propertiesBuffer.Add(new KeyValuePair<string, string>(propertyKey, propertyValue));
+                    }
+                    else
+                    {
+                        reader.SkipPayload(propertyType);
+                    }
+                }
+            }
+            else
+            {
+                reader.SkipPayload(tagType);
+            }
+        }
+
+        if (propertiesBuffer.Count is 0)
+        {
+            return new BlockState(name);
+        }
+
+        var array = propertiesBuffer.ToArray();
+        return BlockState.CreateNoCopy(name, array, array.Length);
+    }
+
+    private static ResolvedPaletteEntry? GetResolvedBlockAtWorldPos(int3 queryWorldPos, ref GetBlockAtPosState state)
+    {
+        var rawBlockPos = queryWorldPos - state.Offset;
+
+        var targetSubChunkCoord = new int3(
+            rawBlockPos.X >> 4,
+            rawBlockPos.Y >> 4,
+            rawBlockPos.Z >> 4
+        );
+
+        if (!state.Cache.TryGetValue(targetSubChunkCoord, out var targetSubChunk))
+        {
+            return null;
+        }
+
+        var localX = rawBlockPos.X & 15;
+        var localY = rawBlockPos.Y & 15;
+        var localZ = rawBlockPos.Z & 15;
+        var targetIndex = localX + (localZ << 4) + (localY << 8);
+        var entry = targetSubChunk.ResolvedPalette[targetSubChunk.Blocks[targetIndex]];
+        return entry.IsInvisible ? null : entry;
+    }
+
+    private void ProcessCachedSubChunk(CachedSubChunk subChunk, Dictionary<int3, CachedSubChunk> cache, MeshData.Builder mesh, int3 offset)
+    {
+        var position = subChunk.ChunkPosition;
+        var chunkBlockPosition = position * ChunkUtils.SubChunkSize;
+
+        cache.TryGetValue(new int3(position.X + 1, position.Y, position.Z), out var neighborEast);
+        cache.TryGetValue(new int3(position.X - 1, position.Y, position.Z), out var neighborWest);
+        cache.TryGetValue(new int3(position.X, position.Y + 1, position.Z), out var neighborUp);
+        cache.TryGetValue(new int3(position.X, position.Y - 1, position.Z), out var neighborDown);
+        cache.TryGetValue(new int3(position.X, position.Y, position.Z + 1), out var neighborSouth);
+        cache.TryGetValue(new int3(position.X, position.Y, position.Z - 1), out var neighborNorth);
+
+        var neighbors = new NeighborSubChunks(subChunk, neighborEast, neighborWest, neighborUp, neighborDown, neighborSouth, neighborNorth);
+        var state = new GetBlockAtPosState(cache, offset);
+
+        var blocks = subChunk.Blocks;
+        var palette = subChunk.ResolvedPalette;
+        var baseWorldX = chunkBlockPosition.X + offset.X;
+        var baseWorldY = chunkBlockPosition.Y + offset.Y;
+        var baseWorldZ = chunkBlockPosition.Z + offset.Z;
+
+        var index = 0;
+        for (var y = 0; y < ChunkUtils.SubChunkSize; y++)
+        {
+            var worldY = baseWorldY + y;
+            for (var z = 0; z < ChunkUtils.Width; z++)
+            {
+                var worldZ = baseWorldZ + z;
+                for (var x = 0; x < ChunkUtils.Width; x++)
+                {
+                    var entry = palette[blocks[index++]];
+                    if (entry.IsInvisible)
+                    {
+                        continue;
+                    }
+
+                    var currentWorldPosition = new int3(baseWorldX + x, worldY, worldZ);
+
+                    if (entry.IsFluid)
+                    {
+                        mesh.RegisterBlock(currentWorldPosition);
+                        GenerateFluidMesh(entry.State, currentWorldPosition, mesh, ref state);
+                        continue;
+                    }
+
+                    var groups = entry.VariantGroups;
+                    if (groups is null or { Length: 0 })
+                    {
+                        continue;
+                    }
+
+                    mesh.RegisterBlock(currentWorldPosition);
+
+                    var worldPositionVector = new Vector3(currentWorldPosition.X, currentWorldPosition.Y, currentWorldPosition.Z);
+                    for (var i = 0; i < groups.Length; i++)
+                    {
+                        var group = groups[i];
+                        var variant = PickPrecomputedVariant(group, _rng);
+                        EmitPrecomputedVariant(variant.Faces, worldPositionVector, x, y, z, mesh, in neighbors);
+                    }
+                }
+            }
+        }
+    }
+
+    private static PrecomputedVariant PickPrecomputedVariant(PrecomputedVariantGroup group, Random rng)
+    {
+        var variants = group.Variants;
+        if (variants.Length is 1)
+        {
+            return variants[0];
+        }
+
+        var randomValue = rng.NextSingle() * group.TotalWeight;
+        var cumulative = 0f;
+        for (var i = 0; i < variants.Length; i++)
+        {
+            cumulative += variants[i].Weight;
+            if (randomValue < cumulative)
+            {
+                return variants[i];
+            }
+        }
+
+        return variants[^1];
+    }
+
+    private static void EmitPrecomputedVariant(
+        PrecomputedFace[] faces,
+        Vector3 blockPosition,
+        int localX,
+        int localY,
+        int localZ,
+        MeshData.Builder mesh,
+        in NeighborSubChunks neighbors)
+    {
+        for (var i = 0; i < faces.Length; i++)
+        {
+            ref var face = ref faces[i];
+            if (face.ActualCullDirection >= 0 && neighbors.IsNeighborFaceOpaque(localX, localY, localZ, (Direction)face.ActualCullDirection))
+            {
+                continue;
+            }
+
+            var primitive = face.CachedPrimitive ??= mesh.GetPrimitive(face.Texture);
+            var startIndex = primitive.VertexCount;
+            primitive.AddVertex(new MeshVertex(blockPosition + face.Vertex0, face.Normal, face.Uv0));
+            primitive.AddVertex(new MeshVertex(blockPosition + face.Vertex1, face.Normal, face.Uv1));
+            primitive.AddVertex(new MeshVertex(blockPosition + face.Vertex2, face.Normal, face.Uv2));
+            primitive.AddVertex(new MeshVertex(blockPosition + face.Vertex3, face.Normal, face.Uv3));
+            primitive.AddIndex(startIndex + 0);
+            primitive.AddIndex(startIndex + 1);
+            primitive.AddIndex(startIndex + 2);
+            primitive.AddIndex(startIndex + 2);
+            primitive.AddIndex(startIndex + 3);
+            primitive.AddIndex(startIndex + 0);
+        }
+    }
+
+    private void GenerateFluidMesh(
+         BlockState blockState,
          int3 blockPosition,
          MeshData.Builder mesh,
-         ref TState state,
-         GetBlockAtPos<TState> getBlockAtPos,
-         Action<BlockState> disposeBlockState)
-         where TState : struct
+         ref GetBlockAtPosState state)
     {
+        var blockName = blockState.BlockId;
         var textureName = blockName switch
         {
             "minecraft:water" => "minecraft:block/water_still",
@@ -484,14 +872,7 @@ public sealed class WorldMeshGenerator
         var primitive = mesh.GetPrimitive(textureName);
 
         // Calculate base height for the current block (fallback)
-        var level = 0;
-        if (paletteEntry.Value.TryGetValue("Properties", out var propsTag) && propsTag is TagCompound props)
-        {
-            if (props.Value.TryGetValue("level", out var levelTag) && levelTag is TagString levelStr)
-            {
-                _ = int.TryParse(levelStr.Value, CultureInfo.InvariantCulture, out level);
-            }
-        }
+        var level = GetLevelFromBlockState(blockState);
 
         var baseHeight = 14f / 16f;
         if (level >= 8)
@@ -503,34 +884,21 @@ public sealed class WorldMeshGenerator
             baseHeight = float.Max(0.1f, (14f - level * 1.5f) / 16f);
         }
 
-        float GetFluidHeightForBlock(int3 pos, ref TState state)
+        float GetFluidHeightForBlock(int3 pos, ref GetBlockAtPosState state)
         {
-            var block = getBlockAtPos(pos, ref state);
-            if (block is null || block.Value.BlockId != blockName)
+            var block = GetResolvedBlockAtWorldPos(pos, ref state);
+            if (block is null || block.Value.State.BlockId != blockName)
             {
-                if (block is not null)
-                {
-                    disposeBlockState(block.Value);
-                }
-
                 return -1f;
             }
 
-            var upBlock = getBlockAtPos(pos + new int3(0, 1, 0), ref state);
-            var hasFluidAbove = upBlock is not null && upBlock.Value.BlockId == blockName;
-            if (upBlock is not null)
+            var upBlock = GetResolvedBlockAtWorldPos(pos + new int3(0, 1, 0), ref state);
+            if (upBlock is not null && upBlock.Value.State.BlockId == blockName)
             {
-                disposeBlockState(upBlock.Value);
-            }
-
-            if (hasFluidAbove)
-            {
-                disposeBlockState(block.Value);
                 return 1f;
             }
 
-            var blockLevel = GetLevelFromBlockState(block.Value);
-            disposeBlockState(block.Value);
+            var blockLevel = GetLevelFromBlockState(block.Value.State);
 
             if (blockLevel >= 8)
             {
@@ -540,7 +908,7 @@ public sealed class WorldMeshGenerator
             return float.Max(0.1f, (14f - blockLevel * 1.5f) / 16f);
         }
 
-        float GetCornerHeight(int dx, int dz, ref TState state)
+        float GetCornerHeight(int dx, int dz, ref GetBlockAtPosState state)
         {
             var fluidCount = 0;
             var heightSum = 0f;
@@ -576,21 +944,19 @@ public sealed class WorldMeshGenerator
         {
             var dir = (Direction)i;
             var neighborPos = blockPosition + GeneratorUtils.GetDirectionOffset(dir);
-            var neighbor = getBlockAtPos(neighborPos, ref state);
+            var neighbor = GetResolvedBlockAtWorldPos(neighborPos, ref state);
 
             var cull = false;
             if (neighbor is not null)
             {
-                if (neighbor.Value.BlockId == blockName)
+                if (neighbor.Value.State.BlockId == blockName)
                 {
                     cull = true;
                 }
-                else if (IsBlockFullAndOpaque(neighbor.Value, (Direction)((int)dir ^ 1)))
+                else if ((neighbor.Value.FullOpaqueMask & (1 << (i ^ 1))) != 0)
                 {
                     cull = true;
                 }
-
-                disposeBlockState(neighbor.Value);
             }
 
             if (!cull)
@@ -608,31 +974,6 @@ public sealed class WorldMeshGenerator
         }
 
         return 0;
-    }
-
-    private bool IsBlockFullAndOpaque(BlockState blockState, Direction faceDirection)
-    {
-        // todo: implement properly instead of hardcoded list
-        if (blockState.BlockId.ContainsAny(FullAndOpaqueBlocks))
-        {
-            return false;
-        }
-
-        var modelVariants = ArrayPool<VariantModel>.Shared.Rent(64);
-        try
-        {
-            // todo: the rng doesn't change this... right?
-            if (!_resourcePack.TryGetModelVariants(blockState, _rng, modelVariants, out var modelVariantsLength))
-            {
-                return false;
-            }
-
-            return IsFaceFullAndOpaque(modelVariants.AsSpan(0, modelVariantsLength), faceDirection);
-        }
-        finally
-        {
-            ArrayPool<VariantModel>.Shared.Return(modelVariants);
-        }
     }
 
     private bool IsFaceFullAndOpaque(ReadOnlySpan<VariantModel> modelVariants, Direction faceDirection)
@@ -760,10 +1101,220 @@ public sealed class WorldMeshGenerator
 
     private sealed class CachedSubChunk
     {
-        public TagList Palette { get; init; } = null!;
-        public int[] Blocks { get; init; } = null!;
+        public BlockState[] Palette { get; init; } = null!;
+        public ResolvedPaletteEntry[] ResolvedPalette { get; set; } = null!;
+        public bool HasVisibleBlocks { get; set; }
+        public ushort[] Blocks { get; init; } = null!;
         public int3 ChunkPosition { get; init; }
     }
 
-    private readonly record struct GetBlockAtPosState(Dictionary<int3, CachedSubChunk> Cache, int3 Offset);
+    private readonly struct ResolvedPaletteEntry
+    {
+        public readonly BlockState State;
+        public readonly PrecomputedVariantGroup[]? VariantGroups;
+        public readonly byte FullOpaqueMask;
+        public readonly bool IsInvisible;
+        public readonly bool IsFluid;
+
+        public ResolvedPaletteEntry(BlockState state, bool isInvisible, bool isFluid, byte fullOpaqueMask, PrecomputedVariantGroup[]? variantGroups)
+        {
+            State = state;
+            IsInvisible = isInvisible;
+            IsFluid = isFluid;
+            FullOpaqueMask = fullOpaqueMask;
+            VariantGroups = variantGroups;
+        }
+    }
+
+    private readonly struct PrecomputedVariantGroup
+    {
+        public readonly PrecomputedVariant[] Variants;
+        public readonly int TotalWeight;
+
+        public PrecomputedVariantGroup(PrecomputedVariant[] variants, int totalWeight)
+        {
+            Variants = variants;
+            TotalWeight = totalWeight;
+        }
+    }
+
+    private readonly struct PrecomputedVariant
+    {
+        public readonly PrecomputedFace[] Faces;
+        public readonly int Weight;
+
+        public PrecomputedVariant(PrecomputedFace[] faces, int weight)
+        {
+            Faces = faces;
+            Weight = weight;
+        }
+    }
+
+    private struct PrecomputedFace
+    {
+        public readonly Vector3 Vertex0;
+        public readonly Vector3 Vertex1;
+        public readonly Vector3 Vertex2;
+        public readonly Vector3 Vertex3;
+        public readonly Vector3 Normal;
+        public readonly Vector2 Uv0;
+        public readonly Vector2 Uv1;
+        public readonly Vector2 Uv2;
+        public readonly Vector2 Uv3;
+        public readonly sbyte ActualCullDirection;
+        public readonly string Texture;
+        public MeshPrimitive.Builder? CachedPrimitive;
+
+        public PrecomputedFace(
+            Vector3 vertex0,
+            Vector3 vertex1,
+            Vector3 vertex2,
+            Vector3 vertex3,
+            Vector3 normal,
+            Vector2 uv0,
+            Vector2 uv1,
+            Vector2 uv2,
+            Vector2 uv3,
+            sbyte actualCullDirection,
+            string texture)
+        {
+            Vertex0 = vertex0;
+            Vertex1 = vertex1;
+            Vertex2 = vertex2;
+            Vertex3 = vertex3;
+            Normal = normal;
+            Uv0 = uv0;
+            Uv1 = uv1;
+            Uv2 = uv2;
+            Uv3 = uv3;
+            ActualCullDirection = actualCullDirection;
+            Texture = texture;
+            CachedPrimitive = null;
+        }
+    }
+
+    private readonly struct NeighborSubChunks
+    {
+        private readonly CachedSubChunk _center;
+        private readonly CachedSubChunk? _east;
+        private readonly CachedSubChunk? _west;
+        private readonly CachedSubChunk? _up;
+        private readonly CachedSubChunk? _down;
+        private readonly CachedSubChunk? _south;
+        private readonly CachedSubChunk? _north;
+
+        public NeighborSubChunks(
+            CachedSubChunk center,
+            CachedSubChunk? east,
+            CachedSubChunk? west,
+            CachedSubChunk? up,
+            CachedSubChunk? down,
+            CachedSubChunk? south,
+            CachedSubChunk? north)
+        {
+            _center = center;
+            _east = east;
+            _west = west;
+            _up = up;
+            _down = down;
+            _south = south;
+            _north = north;
+        }
+
+        public bool IsNeighborFaceOpaque(int x, int y, int z, Direction direction)
+        {
+            CachedSubChunk? target;
+            switch (direction)
+            {
+                case Direction.East:
+                    if (++x < 16)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        x = 0;
+                        target = _east;
+                    }
+
+                    break;
+                case Direction.West:
+                    if (--x >= 0)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        x = 15;
+                        target = _west;
+                    }
+
+                    break;
+                case Direction.Up:
+                    if (++y < 16)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        y = 0;
+                        target = _up;
+                    }
+
+                    break;
+                case Direction.Down:
+                    if (--y >= 0)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        y = 15;
+                        target = _down;
+                    }
+
+                    break;
+                case Direction.South:
+                    if (++z < 16)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        z = 0;
+                        target = _south;
+                    }
+
+                    break;
+                case Direction.North:
+                    if (--z >= 0)
+                    {
+                        target = _center;
+                    }
+                    else
+                    {
+                        z = 15;
+                        target = _north;
+                    }
+
+                    break;
+                default:
+                    return false;
+            }
+
+            if (target is null)
+            {
+                return false;
+            }
+
+            var blockIndex = target.Blocks[x + (z << 4) + (y << 8)];
+            var oppositeBit = 1 << ((int)direction ^ 1);
+            return (target.ResolvedPalette[blockIndex].FullOpaqueMask & oppositeBit) != 0;
+        }
+    }
+
+    private readonly record struct GetBlockAtPosState(
+        Dictionary<int3, CachedSubChunk> Cache,
+        int3 Offset
+    );
 }

@@ -183,7 +183,7 @@ internal static class GeneratorUtils
         primitive.AddIndex(startIndex + 0);
     }
 
-    private static void GetFaceVertices(Direction dir, Vector3 from, Vector3 to, Span<Vector3> corners, out Vector3 normal)
+    internal static void GetFaceVertices(Direction dir, Vector3 from, Vector3 to, Span<Vector3> corners, out Vector3 normal)
     {
         Debug.Assert(corners.Length is 4);
 
@@ -238,7 +238,7 @@ internal static class GeneratorUtils
         }
     }
 
-    private static void CalculateUVs(UVCoordinates uv, int rotation, Span<Vector2> result)
+    internal static void CalculateUVs(UVCoordinates uv, int rotation, Span<Vector2> result)
     {
         Debug.Assert(result.Length is 4);
 

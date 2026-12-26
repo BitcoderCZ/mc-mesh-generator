@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace BitcoderCZ.Minecraft.MeshGenerator;
 
 /// <summary>
@@ -5,6 +7,9 @@ namespace BitcoderCZ.Minecraft.MeshGenerator;
 /// </summary>
 public sealed class MeshPrimitive
 {
+    private readonly List<MeshVertex>? _verticesList;
+    private readonly List<int>? _indicesList;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="MeshPrimitive"/> class.
     /// </summary>
@@ -14,6 +19,8 @@ public sealed class MeshPrimitive
     {
         Vertices = vertices;
         Indices = indices;
+        _verticesList = vertices as List<MeshVertex>;
+        _indicesList = indices as List<int>;
     }
 
     /// <summary>
@@ -25,6 +32,22 @@ public sealed class MeshPrimitive
     /// Gets a list of the indices.
     /// </summary>
     public IReadOnlyList<int> Indices { get; } = [];
+
+    /// <summary>
+    /// Gets a contiguous span of the vertices if backed by a <see cref="List{T}"/> or array.
+    /// </summary>
+    public ReadOnlySpan<MeshVertex> VerticesSpan
+        => _verticesList is not null
+            ? CollectionsMarshal.AsSpan(_verticesList)
+            : Vertices is MeshVertex[] array ? array : [.. Vertices];
+
+    /// <summary>
+    /// Gets a contiguous span of the indices if backed by a <see cref="List{T}"/> or array.
+    /// </summary>
+    public ReadOnlySpan<int> IndicesSpan
+        => _indicesList is not null
+            ? CollectionsMarshal.AsSpan(_indicesList)
+            : Indices is int[] array ? array : [.. Indices];
 
     /// <summary>
     /// Builder for the <see cref="MeshPrimitive"/> class.

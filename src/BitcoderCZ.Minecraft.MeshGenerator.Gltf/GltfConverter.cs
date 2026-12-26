@@ -1,6 +1,10 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using SharpGLTF.Geometry;
 using SharpGLTF.Geometry.VertexTypes;
 using SharpGLTF.Materials;
@@ -128,6 +132,448 @@ public sealed class GltfConverter : IDisposable
 
         return sceneBuilder.ToGltf2();
     }
+
+    /// <summary>
+    /// Writes the <see cref="MeshData"/> directly as a glTF 2.0 binary (.glb) to <paramref name="output"/>.
+    /// </summary>
+    /// <param name="mesh">The <see cref="MeshData"/> to write.</param>
+    /// <param name="output">The destination stream.</param>
+    /// <param name="cancellationToken">An optional cancellation token.</param>
+    /// <returns>The task object representing the asynchronous operation.</returns>
+    public async Task WriteGlbAsync(MeshData mesh, Stream output, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(mesh);
+        ArgumentNullException.ThrowIfNull(output);
+
+        var biome = new Biome("forest", 0.7f, 0.8f);
+        var primitiveCount = mesh.Primitives.Count;
+
+        var primitiveInfos = new GlbPrimitiveInfo[primitiveCount];
+        var imageBytesList = new List<byte[]>(primitiveCount);
+        var imageIndexByBytes = new Dictionary<byte[], int>(ReferenceEqualityComparer.Instance);
+
+        var validPrimitiveCount = 0;
+        var binaryOffset = 0;
+
+        foreach (var entry in mesh.Primitives)
+        {
+            var primitiveData = entry.Value;
+            var vertexCount = primitiveData.Vertices.Count;
+            var indexCount = primitiveData.Indices.Count;
+            if (vertexCount is 0 || indexCount is 0)
+            {
+                continue;
+            }
+
+            var (textureId, inlineColor) = ParseTextureKey(entry.Key);
+
+            byte[] textureBytes;
+            if (mesh.EmbeddedTextures.TryGetValue(textureId, out var embeddedBytes))
+            {
+                textureBytes = embeddedBytes;
+            }
+            else
+            {
+                var queryIndex = textureId.IndexOf('?');
+                var baseTextureId = queryIndex >= 0 ? textureId[..queryIndex] : textureId;
+                if (baseTextureId is "fountain:entity/persona_mob" && !_resourcePackManager.HasTexture(baseTextureId))
+                {
+                    baseTextureId = "minecraft:entity/player/wide/steve";
+                }
+
+                textureBytes = await _resourcePackManager.TryGetTextureDataAsync(baseTextureId, cancellationToken) ?? MissingTexturePng.Value;
+            }
+
+            if (!imageIndexByBytes.TryGetValue(textureBytes, out var imageIndex))
+            {
+                imageIndex = imageBytesList.Count;
+                imageIndexByBytes[textureBytes] = imageIndex;
+                imageBytesList.Add(textureBytes);
+            }
+
+            var colorMultiplier = inlineColor ?? await TryGetColorMultiplierAsync(textureId, biome);
+
+            ComputeVertexBounds(primitiveData, out var minPosition, out var maxPosition);
+
+            var vertexByteOffset = binaryOffset;
+            var vertexByteLength = vertexCount * 32;
+            binaryOffset += vertexByteLength;
+
+            var useUShortIndices = vertexCount <= ushort.MaxValue;
+            var indexByteOffset = binaryOffset;
+            var indexByteLength = indexCount * (useUShortIndices ? 2 : 4);
+            binaryOffset += Align4(indexByteLength);
+
+            primitiveInfos[validPrimitiveCount++] = new GlbPrimitiveInfo(
+                TextureId: textureId,
+                Primitive: primitiveData,
+                ImageIndex: imageIndex,
+                ColorMultiplier: colorMultiplier,
+                DoubleSided: IsEntityTexture(textureId),
+                SemiTransparent: IsTextureSemiTransparent(textureId),
+                MinPosition: minPosition,
+                MaxPosition: maxPosition,
+                VertexCount: vertexCount,
+                IndexCount: indexCount,
+                UseUShortIndices: useUShortIndices,
+                VertexByteOffset: vertexByteOffset,
+                VertexByteLength: vertexByteLength,
+                IndexByteOffset: indexByteOffset,
+                IndexByteLength: indexByteLength);
+        }
+
+        WriteGlbBody(primitiveInfos.AsSpan(0, validPrimitiveCount), imageBytesList, binaryOffset, output);
+    }
+
+    private static void ComputeVertexBounds(MeshPrimitive primitive, out Vector3 minPosition, out Vector3 maxPosition)
+    {
+        var vertices = primitive.VerticesSpan;
+        minPosition = new Vector3(float.MaxValue);
+        maxPosition = new Vector3(float.MinValue);
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            var position = vertices[i].Position;
+            minPosition = Vector3.Min(minPosition, position);
+            maxPosition = Vector3.Max(maxPosition, position);
+        }
+    }
+
+    private static void WriteGlbBody(ReadOnlySpan<GlbPrimitiveInfo> primitiveInfos, List<byte[]> imageBytesList, int binaryOffset, Stream output)
+    {
+        var validPrimitiveCount = primitiveInfos.Length;
+
+        var imageByteOffsets = new int[imageBytesList.Count];
+        for (var i = 0; i < imageBytesList.Count; i++)
+        {
+            imageByteOffsets[i] = binaryOffset;
+            binaryOffset += Align4(imageBytesList[i].Length);
+        }
+
+        var totalBinaryLength = binaryOffset;
+
+        var jsonBuffer = new ArrayBufferWriter<byte>(4096 + validPrimitiveCount * 512);
+        using (var writer = new Utf8JsonWriter(jsonBuffer))
+        {
+            writer.WriteStartObject();
+
+            writer.WriteStartObject("asset"u8);
+            writer.WriteString("version"u8, "2.0"u8);
+            writer.WriteString("generator"u8, "BitcoderCZ.Minecraft.MeshGenerator"u8);
+            writer.WriteEndObject();
+
+            writer.WriteNumber("scene"u8, 0);
+
+            writer.WriteStartArray("scenes"u8);
+            writer.WriteStartObject();
+            writer.WriteStartArray("nodes"u8);
+            writer.WriteNumberValue(0);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("nodes"u8);
+            writer.WriteStartObject();
+            writer.WriteNumber("mesh"u8, 0);
+            writer.WriteEndObject();
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("buffers"u8);
+            writer.WriteStartObject();
+            writer.WriteNumber("byteLength"u8, totalBinaryLength);
+            writer.WriteEndObject();
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("bufferViews"u8);
+            for (var i = 0; i < validPrimitiveCount; i++)
+            {
+                ref readonly var info = ref primitiveInfos[i];
+                writer.WriteStartObject();
+                writer.WriteNumber("buffer"u8, 0);
+                writer.WriteNumber("byteOffset"u8, info.VertexByteOffset);
+                writer.WriteNumber("byteLength"u8, info.VertexByteLength);
+                writer.WriteNumber("byteStride"u8, 32);
+                writer.WriteNumber("target"u8, 34962);
+                writer.WriteEndObject();
+
+                writer.WriteStartObject();
+                writer.WriteNumber("buffer"u8, 0);
+                writer.WriteNumber("byteOffset"u8, info.IndexByteOffset);
+                writer.WriteNumber("byteLength"u8, info.IndexByteLength);
+                writer.WriteNumber("target"u8, 34963);
+                writer.WriteEndObject();
+            }
+
+            var imageBufferViewStart = validPrimitiveCount * 2;
+            for (var i = 0; i < imageBytesList.Count; i++)
+            {
+                writer.WriteStartObject();
+                writer.WriteNumber("buffer"u8, 0);
+                writer.WriteNumber("byteOffset"u8, imageByteOffsets[i]);
+                writer.WriteNumber("byteLength"u8, imageBytesList[i].Length);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("accessors"u8);
+            for (var i = 0; i < validPrimitiveCount; i++)
+            {
+                ref readonly var info = ref primitiveInfos[i];
+                var vertexBufferViewIndex = i * 2;
+                var indexBufferViewIndex = vertexBufferViewIndex + 1;
+
+                writer.WriteStartObject();
+                writer.WriteNumber("bufferView"u8, vertexBufferViewIndex);
+                writer.WriteNumber("byteOffset"u8, 0);
+                writer.WriteNumber("componentType"u8, 5126);
+                writer.WriteNumber("count"u8, info.VertexCount);
+                writer.WriteString("type"u8, "VEC3"u8);
+                writer.WriteStartArray("min"u8);
+                writer.WriteNumberValue(info.MinPosition.X);
+                writer.WriteNumberValue(info.MinPosition.Y);
+                writer.WriteNumberValue(info.MinPosition.Z);
+                writer.WriteEndArray();
+                writer.WriteStartArray("max"u8);
+                writer.WriteNumberValue(info.MaxPosition.X);
+                writer.WriteNumberValue(info.MaxPosition.Y);
+                writer.WriteNumberValue(info.MaxPosition.Z);
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+
+                writer.WriteStartObject();
+                writer.WriteNumber("bufferView"u8, vertexBufferViewIndex);
+                writer.WriteNumber("byteOffset"u8, 12);
+                writer.WriteNumber("componentType"u8, 5126);
+                writer.WriteNumber("count"u8, info.VertexCount);
+                writer.WriteString("type"u8, "VEC3"u8);
+                writer.WriteEndObject();
+
+                writer.WriteStartObject();
+                writer.WriteNumber("bufferView"u8, vertexBufferViewIndex);
+                writer.WriteNumber("byteOffset"u8, 24);
+                writer.WriteNumber("componentType"u8, 5126);
+                writer.WriteNumber("count"u8, info.VertexCount);
+                writer.WriteString("type"u8, "VEC2"u8);
+                writer.WriteEndObject();
+
+                writer.WriteStartObject();
+                writer.WriteNumber("bufferView"u8, indexBufferViewIndex);
+                writer.WriteNumber("componentType"u8, info.UseUShortIndices ? 5123 : 5125);
+                writer.WriteNumber("count"u8, info.IndexCount);
+                writer.WriteString("type"u8, "SCALAR"u8);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+
+            if (imageBytesList.Count > 0)
+            {
+                writer.WriteStartArray("samplers"u8);
+                writer.WriteStartObject();
+                writer.WriteNumber("magFilter"u8, 9728);
+                writer.WriteNumber("minFilter"u8, 9728);
+                writer.WriteEndObject();
+                writer.WriteEndArray();
+
+                writer.WriteStartArray("images"u8);
+                for (var i = 0; i < imageBytesList.Count; i++)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteNumber("bufferView"u8, imageBufferViewStart + i);
+                    writer.WriteString("mimeType"u8, "image/png"u8);
+                    writer.WriteEndObject();
+                }
+
+                writer.WriteEndArray();
+
+                writer.WriteStartArray("textures"u8);
+                for (var i = 0; i < imageBytesList.Count; i++)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteNumber("sampler"u8, 0);
+                    writer.WriteNumber("source"u8, i);
+                    writer.WriteEndObject();
+                }
+
+                writer.WriteEndArray();
+            }
+
+            writer.WriteStartArray("materials"u8);
+            for (var i = 0; i < validPrimitiveCount; i++)
+            {
+                ref readonly var info = ref primitiveInfos[i];
+                writer.WriteStartObject();
+                writer.WriteString("name"u8, info.TextureId);
+                writer.WriteStartObject("pbrMetallicRoughness"u8);
+                writer.WriteStartObject("baseColorTexture"u8);
+                writer.WriteNumber("index"u8, info.ImageIndex);
+                writer.WriteEndObject();
+                if (info.ColorMultiplier is { } color)
+                {
+                    writer.WriteStartArray("baseColorFactor"u8);
+                    writer.WriteNumberValue(color.X);
+                    writer.WriteNumberValue(color.Y);
+                    writer.WriteNumberValue(color.Z);
+                    writer.WriteNumberValue(color.W);
+                    writer.WriteEndArray();
+                }
+
+                writer.WriteNumber("metallicFactor"u8, 0);
+                writer.WriteNumber("roughnessFactor"u8, 1);
+                writer.WriteEndObject();
+                writer.WriteString("alphaMode"u8, info.SemiTransparent ? "BLEND"u8 : "MASK"u8);
+                if (info.DoubleSided)
+                {
+                    writer.WriteBoolean("doubleSided"u8, true);
+                }
+
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+
+            writer.WriteStartArray("meshes"u8);
+            writer.WriteStartObject();
+            writer.WriteString("name"u8, "ExportedMesh"u8);
+            writer.WriteStartArray("primitives"u8);
+            for (var i = 0; i < validPrimitiveCount; i++)
+            {
+                var baseAccessorIndex = i * 4;
+                writer.WriteStartObject();
+                writer.WriteStartObject("attributes"u8);
+                writer.WriteNumber("POSITION"u8, baseAccessorIndex + 0);
+                writer.WriteNumber("NORMAL"u8, baseAccessorIndex + 1);
+                writer.WriteNumber("TEXCOORD_0"u8, baseAccessorIndex + 2);
+                writer.WriteEndObject();
+                writer.WriteNumber("indices"u8, baseAccessorIndex + 3);
+                writer.WriteNumber("material"u8, i);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+        }
+
+        var jsonLength = jsonBuffer.WrittenCount;
+        var jsonPaddedLength = Align4(jsonLength);
+        var jsonPadding = jsonPaddedLength - jsonLength;
+        if (jsonPadding > 0)
+        {
+            var paddingSpan = jsonBuffer.GetSpan(jsonPadding);
+            paddingSpan[..jsonPadding].Fill((byte)' ');
+            jsonBuffer.Advance(jsonPadding);
+        }
+
+        var totalGlbLength = 12 + 8 + jsonPaddedLength + 8 + totalBinaryLength;
+
+        if (output is MemoryStream memoryStream && memoryStream.Capacity < memoryStream.Position + totalGlbLength)
+        {
+            memoryStream.Capacity = checked((int)(memoryStream.Position + totalGlbLength));
+        }
+
+        Span<byte> header = stackalloc byte[20];
+        BinaryPrimitives.WriteUInt32LittleEndian(header[0..], 0x46546C67u);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[4..], 2u);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[8..], (uint)totalGlbLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[12..], (uint)jsonPaddedLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[16..], 0x4E4F534Au);
+        output.Write(header);
+
+        output.Write(jsonBuffer.WrittenSpan);
+
+        Span<byte> binaryHeader = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(binaryHeader[0..], (uint)totalBinaryLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(binaryHeader[4..], 0x004E4942u);
+        output.Write(binaryHeader);
+
+        Span<byte> zeroPadding = stackalloc byte[4];
+        zeroPadding.Clear();
+        byte[]? ushortScratch = null;
+        try
+        {
+            for (var i = 0; i < validPrimitiveCount; i++)
+            {
+                ref readonly var info = ref primitiveInfos[i];
+                var vertices = info.Primitive.VerticesSpan;
+                output.Write(MemoryMarshal.AsBytes(vertices));
+
+                var indices = info.Primitive.IndicesSpan;
+                if (info.UseUShortIndices)
+                {
+                    var neededBytes = indices.Length * 2;
+                    if (ushortScratch is null || ushortScratch.Length < neededBytes)
+                    {
+                        if (ushortScratch is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(ushortScratch);
+                        }
+
+                        ushortScratch = ArrayPool<byte>.Shared.Rent(neededBytes);
+                    }
+
+                    var destination = MemoryMarshal.Cast<byte, ushort>(ushortScratch.AsSpan(0, neededBytes));
+                    for (var j = 0; j < indices.Length; j++)
+                    {
+                        destination[j] = (ushort)indices[j];
+                    }
+
+                    output.Write(ushortScratch, 0, neededBytes);
+                    var padding = Align4(neededBytes) - neededBytes;
+                    if (padding > 0)
+                    {
+                        output.Write(zeroPadding[..padding]);
+                    }
+                }
+                else
+                {
+                    output.Write(MemoryMarshal.AsBytes(indices));
+                }
+            }
+        }
+        finally
+        {
+            if (ushortScratch is not null)
+            {
+                ArrayPool<byte>.Shared.Return(ushortScratch);
+            }
+        }
+
+        for (var i = 0; i < imageBytesList.Count; i++)
+        {
+            var image = imageBytesList[i];
+            output.Write(image, 0, image.Length);
+            var padding = Align4(image.Length) - image.Length;
+            if (padding > 0)
+            {
+                output.Write(zeroPadding[..padding]);
+            }
+        }
+    }
+
+    private static int Align4(int value)
+        => (value + 3) & ~3;
+
+    private readonly record struct GlbPrimitiveInfo(
+        string TextureId,
+        MeshPrimitive Primitive,
+        int ImageIndex,
+        Vector4? ColorMultiplier,
+        bool DoubleSided,
+        bool SemiTransparent,
+        Vector3 MinPosition,
+        Vector3 MaxPosition,
+        int VertexCount,
+        int IndexCount,
+        bool UseUShortIndices,
+        int VertexByteOffset,
+        int VertexByteLength,
+        int IndexByteOffset,
+        int IndexByteLength
+    );
 
     /// <inheritdoc/>
     public void Dispose()

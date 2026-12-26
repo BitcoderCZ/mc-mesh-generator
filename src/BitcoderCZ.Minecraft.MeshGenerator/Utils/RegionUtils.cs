@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
@@ -161,6 +162,118 @@ internal static partial class RegionUtils
         uncompressed.Position = 0;
 
         return uncompressed;
+    }
+
+    /// <exception cref="InvalidDataException">Thrown if the compression type is invalid.</exception>
+    public static ReadOnlySpan<byte> DecompressChunkInto(
+        ReadOnlySpan<byte> regionData,
+        int2 localPosition,
+        ref byte[] destination,
+        ref ZLibDecoder? zlibDecoder,
+        ref GZipDecoder? gzipDecoder)
+    {
+        ValidateLocalCoords(localPosition);
+
+        var chunkIndex = LocalToIndex(localPosition);
+        var offset = (BinaryPrimitives.ReadInt32BigEndian(regionData[(chunkIndex * 4)..]) >> 8) * ChunkSize;
+        var length = BinaryPrimitives.ReadInt32BigEndian(regionData[offset..]) - 1;
+        var compressionType = regionData[offset + 4];
+        var chunkData = regionData.Slice(offset + 5, length);
+
+        if (compressionType is CompressionTypeNone)
+        {
+            return chunkData;
+        }
+
+        if (compressionType is CompressionTypeZlib)
+        {
+            zlibDecoder ??= new ZLibDecoder();
+            zlibDecoder.Reset();
+
+            var source = chunkData;
+            var totalWritten = 0;
+            while (true)
+            {
+                var status = zlibDecoder.Decompress(source, destination.AsSpan(totalWritten), out var consumed, out var written);
+                totalWritten += written;
+                source = source[consumed..];
+
+                if (status is OperationStatus.Done)
+                {
+                    return destination.AsSpan(0, totalWritten);
+                }
+
+                if (status is OperationStatus.DestinationTooSmall)
+                {
+                    var grown = ArrayPool<byte>.Shared.Rent(destination.Length * 2);
+                    destination.AsSpan(0, totalWritten).CopyTo(grown);
+                    ArrayPool<byte>.Shared.Return(destination);
+                    destination = grown;
+                    continue;
+                }
+
+                if (status is OperationStatus.NeedMoreData)
+                {
+                    if (!source.IsEmpty && (consumed > 0 || written > 0))
+                    {
+                        continue;
+                    }
+
+                    if (totalWritten > 0)
+                    {
+                        return destination.AsSpan(0, totalWritten);
+                    }
+                }
+
+                throw new InvalidDataException($"Failed to decompress ZLib chunk data (status: {status}).");
+            }
+        }
+
+        if (compressionType is CompressionTypeGzip)
+        {
+            gzipDecoder ??= new GZipDecoder();
+            gzipDecoder.Reset();
+
+            var source = chunkData;
+            var totalWritten = 0;
+            while (true)
+            {
+                var status = gzipDecoder.Decompress(source, destination.AsSpan(totalWritten), out var consumed, out var written);
+                totalWritten += written;
+                source = source[consumed..];
+
+                if (status is OperationStatus.Done)
+                {
+                    return destination.AsSpan(0, totalWritten);
+                }
+
+                if (status is OperationStatus.DestinationTooSmall)
+                {
+                    var grown = ArrayPool<byte>.Shared.Rent(destination.Length * 2);
+                    destination.AsSpan(0, totalWritten).CopyTo(grown);
+                    ArrayPool<byte>.Shared.Return(destination);
+                    destination = grown;
+                    continue;
+                }
+
+                if (status is OperationStatus.NeedMoreData)
+                {
+                    if (!source.IsEmpty && (consumed > 0 || written > 0))
+                    {
+                        continue;
+                    }
+
+                    if (totalWritten > 0)
+                    {
+                        return destination.AsSpan(0, totalWritten);
+                    }
+                }
+
+                throw new InvalidDataException($"Failed to decompress GZip chunk data (status: {status}).");
+            }
+        }
+
+        throw new InvalidDataException($"Invalid/unknown compression type '{compressionType}'.");
     }
 
     /// <exception cref="InvalidDataException">Thrown if the compression type is invalid.</exception>
